@@ -155,16 +155,26 @@ def apply(new: Path) -> None:
     tmp = Path(tempfile.mkdtemp(prefix="app-update-"))
     if sys.platform == "win32":
         script = tmp / "update.cmd"
+        log = tmp / "update.log"
         script.write_text(f'''@echo off
+echo start %date% %time% > "{log}"
 :wait
-tasklist /FI "PID eq {pid}" | find "{pid}" >nul && (timeout /t 1 /nobreak >nul & goto wait)
-robocopy "{new}" "{target}" /MIR /R:5 /W:2 /NFL /NDL /NJH /NJS >nul
+tasklist /FI "PID eq {pid}" /NH 2>nul | find " {pid} " >nul && (ping -n 2 127.0.0.1 >nul & goto wait)
+echo app closed %time% >> "{log}"
+robocopy "{new}" "{target}" /MIR /R:5 /W:2 /NFL /NDL /NJH /NJS >> "{log}" 2>&1
+echo robocopy exit %errorlevel% >> "{log}"
 start "" "{_exe_in(target)}"
 rmdir /s /q "{new.parent.parent}"
-del "%~f0"
+echo done %time% >> "{log}"
 ''', "utf-8")
-        subprocess.Popen(["cmd", "/c", str(script)], creationflags=0x00000008 | 0x00000200,   # detached, new group
-                         close_fds=True)
+        # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB: keeps running after the app exits
+        flags = 0x08000000 | 0x00000200 | 0x01000000
+        try:
+            subprocess.Popen(["cmd", "/c", str(script)], creationflags=flags, close_fds=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:   # breakaway not allowed in this job: start without it
+            subprocess.Popen(["cmd", "/c", str(script)], creationflags=flags & ~0x01000000, close_fds=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
         script = tmp / "update.sh"
         relaunch = f'open "{target}"' if sys.platform == "darwin" else f'nohup "{_exe_in(target)}" >/dev/null 2>&1 &'
