@@ -1,0 +1,81 @@
+{
+  "id": "cad-git-companion",
+  "name": "CAD Git Companion",
+  "version": "1.0.0",
+  "description": "Browse, open, pull, lock, fork and commit CAD files in git repos (Gitea, Forgejo, GitHub, GitLab or any git+LFS server). Needs the CAD Git Companion companion app running.",
+  "capabilities": ["commands@0.2", "ui@0.1", "forms@0.1"],
+  "runtime": {
+    "module": "cad-git-companion.wasm",
+    "commands": [],
+    "entries": [
+      {"name": "library", "effect": "read", "input_schema": {"type": "object", "properties": {}},
+       "slots": [{"kind": "ribbon", "name": "Git"}]},
+      {"name": "save-commit", "effect": "edit",
+       "input_schema": {"type": "object", "required": ["message"], "properties": {
+         "message": {"type": "string", "title": "What did you change?", "default": ""},
+         "export_step": {"type": "boolean", "title": "Also save a STEP copy for other CAD programs", "default": true}
+       }},
+       "slots": [{"kind": "menu", "name": "File"}, {"kind": "ribbon", "name": "Git"}]},
+      {"name": "pull-current", "effect": "edit", "input_schema": {"type": "object", "properties": {}},
+       "slots": [{"kind": "ribbon", "name": "Git"}]},
+      {"name": "lock-current", "effect": "edit", "input_schema": {"type": "object", "properties": {}},
+       "slots": [{"kind": "ribbon", "name": "Git"}]},
+      {"name": "unlock-current", "effect": "edit", "input_schema": {"type": "object", "properties": {}},
+       "slots": [{"kind": "ribbon", "name": "Git"}]},
+      {"name": "new-project", "effect": "edit",
+       "input_schema": {"type": "object", "required": ["name"], "properties": {
+         "name": {"type": "string", "title": "Project name", "default": ""},
+         "description": {"type": "string", "title": "Description", "default": ""},
+         "group": {"type": "string", "title": "Group or organisation (blank = my account)", "default": ""}
+       }},
+       "slots": [{"kind": "ribbon", "name": "Git"}]},
+      {"name": "open-window", "effect": "edit", "input_schema": {"type": "object", "properties": {}},
+       "slots": [{"kind": "ribbon", "name": "Git"}]},
+      {"name": "refresh", "effect": "edit", "input_schema": {"type": "object", "properties": {}}},
+      {"name": "open", "effect": "edit", "input_schema": {"type": "object", "additionalProperties": true, "properties": {}}},
+      {"name": "pull", "effect": "edit", "input_schema": {"type": "object", "additionalProperties": true, "properties": {}}},
+      {"name": "lock", "effect": "edit", "input_schema": {"type": "object", "additionalProperties": true, "properties": {}}},
+      {"name": "unlock", "effect": "edit", "input_schema": {"type": "object", "additionalProperties": true, "properties": {}}},
+      {"name": "fork", "effect": "edit", "input_schema": {"type": "object", "additionalProperties": true, "properties": {}}},
+      {"name": "update-fork", "effect": "edit", "input_schema": {"type": "object", "additionalProperties": true, "properties": {}}},
+      {"name": "show", "effect": "edit", "input_schema": {"type": "object", "additionalProperties": true, "properties": {}}}
+    ],
+    "ui": {
+      "ui_version": 1,
+      "panels": [{
+        "id": "library", "title": "CAD Library", "zones": ["left", "right", "bottom"],
+        "layout": {"root": 0, "nodes": [
+          {"widget": {"group": [1, 2, 3]}},
+          {"widget": {"toolbar": [
+            {"label": "Refresh", "icon": null, "entry": "refresh"},
+            {"label": "Open", "icon": null, "entry": "open"},
+            {"label": "Download / Pull", "icon": null, "entry": "pull"},
+            {"label": "Lock", "icon": null, "entry": "lock"},
+            {"label": "Unlock", "icon": null, "entry": "unlock"}
+          ]}},
+          {"widget": {"toolbar": [
+            {"label": "Fork", "icon": null, "entry": "fork"},
+            {"label": "Update fork", "icon": null, "entry": "update-fork"},
+            {"label": "Show in library app", "icon": null, "entry": "show"}
+          ]}},
+          {"widget": {"table": {
+            "bind": "/rows", "row_id": "id",
+            "columns": [
+              {"key": "repo", "label": "Repo", "unit": null},
+              {"key": "kind", "label": "Main / fork", "unit": null},
+              {"key": "file", "label": "File", "unit": null},
+              {"key": "state", "label": "State", "unit": null}
+            ],
+            "select": "single", "on_select": null, "on_edit": "open"
+          }}}
+        ]}
+      }],
+      "workspaces": []
+    },
+    "limits": {"fuel": 2000000000, "memory_mib": 64, "deadline_ms": 5000},
+    "permissions": {
+      "files": [{"name": "library", "read": true, "write": true}],
+      "clock": true
+    }
+  }
+}

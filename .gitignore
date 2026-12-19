@@ -1,0 +1,11 @@
+e2e-lib/
+.venv*/
+target/
+dist/
+build/
+*.wasm
+__pycache__/
+*.egg-info/
+*.spec
+.DS_Store
+.venv-dev

@@ -1,0 +1,19 @@
+[package]
+name = "cad-git-companion"
+version = "1.0.0"
+edition = "2024"
+
+# A crate of its own; built for wasm32-unknown-unknown and wrapped as a component by build.sh.
+[workspace]
+
+[dependencies]
+serde_json = "1"
+wit-bindgen = "0.63"
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
