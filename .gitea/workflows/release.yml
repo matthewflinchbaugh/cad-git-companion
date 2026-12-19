@@ -33,7 +33,8 @@ jobs:
     steps:
       - name: Get the code
         shell: cmd
-        run: git -c http.extraHeader="Authorization: token ${{ secrets.GITHUB_TOKEN }}" clone --depth 1 --branch "%GITHUB_REF_NAME%" "${{ github.server_url }}/%GITHUB_REPOSITORY%.git" src
+        run: |
+          git -c http.extraHeader="Authorization: token ${{ secrets.GITHUB_TOKEN }}" clone --depth 1 --branch "%GITHUB_REF_NAME%" "${{ github.server_url }}/%GITHUB_REPOSITORY%.git" src
       - name: Build
         shell: cmd
         run: powershell -NoProfile -ExecutionPolicy Bypass -File src\packaging\build-app.ps1
