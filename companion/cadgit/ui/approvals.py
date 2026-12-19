@@ -102,7 +102,7 @@ class ApprovalsWindow(QMainWindow):
             self.list.addTopLevelItem(g)
         select = None
         for c in changes:
-            key = "mine" if c["mine"] else "wait" if c["can_approve"] and c["status"] != "sent back" else "other"
+            key = ("wait" if c["can_approve"] and c["status"] != "sent back" else "mine" if c["mine"] else "other")
             it = QTreeWidgetItem([f"{c['repo']}  ·  {c['title']}", c["author"], c["status"]])
             it.setToolTip(0, f"{c['repo']} #{c['number']}\n{c['body']}")
             it.setForeground(2, QBrush(QColor(STATUS_COLOUR.get(c["status"], "#333"))))
@@ -153,7 +153,8 @@ class ApprovalsWindow(QMainWindow):
         body = c["body"].replace("\n", "<br>")
         self.head.setText(f"<b>{c['title']}</b> &nbsp; <span style='color:{STATUS_COLOUR.get(c['status'], '#333')}'>"
                           f"{c['status']}</span><br><small>{c['repo']} #{c['number']} · by {c['author']} · "
-                          f"updated {c['updated']}</small><br>{body}{notes}")
+                          f"updated {c['updated']}</small><br>{body}{notes}"
+                          + ("".join(f"<br><span style='color:#c62828'><b>⚠ </b>{p}</span>" for p in c.get("problems", []))))
         self.files.setRowCount(0)
         self.before.message("Loading…")
         self.after.message("Loading…")
@@ -171,12 +172,15 @@ class ApprovalsWindow(QMainWindow):
 
     def _buttons(self):
         c = self.current
-        self.b_approve.setEnabled(bool(c and c["can_approve"]))
-        self.b_back.setEnabled(bool(c and c["can_approve"]))
+        blocked = bool(c and c.get("problems"))
+        self.b_approve.setEnabled(bool(c and c["can_approve"]) and not blocked)
+        self.b_approve.setText("Approve my own change && update main" if c and c.get("self_approve")
+                               else "Approve && update main")
+        self.b_back.setEnabled(bool(c and c["can_approve"] and not c.get("self_approve")))
         self.b_withdraw.setEnabled(bool(c and c["mine"]))
         self.b_web.setEnabled(bool(c))
-        self.b_approve.setToolTip("" if not c or c["can_approve"] else
-                                  "Only people allowed to approve in this project can approve, and not their own changes.")
+        self.b_approve.setToolTip("\n".join(c["problems"]) if blocked else "" if not c or c["can_approve"] else
+                                  "Only people allowed to approve in this project can approve changes.")
 
     def _ask(self, action: str, title: str, label: str, required: bool):
         if not self.current:

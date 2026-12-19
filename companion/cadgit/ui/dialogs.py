@@ -4,7 +4,7 @@ import webbrowser
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
+from PySide6.QtWidgets import (QSpinBox, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
                                QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget)
 
 from ..config import APP_NAME, Settings
@@ -233,10 +233,20 @@ class SettingsDialog(QDialog):
         self.pull.setChecked(s.auto_pull_on_open)
         self.lock = QCheckBox("Lock a file when opening it")
         self.lock.setChecked(s.lock_on_open)
+        self.expiry = QSpinBox()
+        self.expiry.setRange(0, 90)
+        self.expiry.setSuffix(" days")
+        self.expiry.setSpecialValueText("never")
+        self.expiry.setValue(int(s.extra.get("lock_expiry_days", 7)))
+        self.expiry.setToolTip("Approvers' apps release locks nobody has touched for this long.")
         form = QFormLayout(self)
         form.addRow("Library folder", w)
         for c in (self.ask, self.step, self.pull, self.lock):
             form.addRow(c)
+        form.addRow("Release old locks after", self.expiry)
+        self.autoupd = QCheckBox("Install new versions of this app automatically")
+        self.autoupd.setChecked(bool(s.extra.get("auto_update", True)))
+        form.addRow(self.autoupd)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
@@ -253,3 +263,5 @@ class SettingsDialog(QDialog):
         self.s.export_step_on_commit = self.step.isChecked()
         self.s.auto_pull_on_open = self.pull.isChecked()
         self.s.lock_on_open = self.lock.isChecked()
+        self.s.extra["lock_expiry_days"] = self.expiry.value()
+        self.s.extra["auto_update"] = self.autoupd.isChecked()

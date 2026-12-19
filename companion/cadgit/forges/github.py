@@ -264,7 +264,8 @@ class GitHub(Forge):
         ev = _REVIEW_EVENTS.get(event.upper(), "COMMENT")
         return self._req("POST", f"/repos/{full_name}/pulls/{number}/reviews", json={"event": ev, "body": body})
 
-    def merge(self, full_name: str, number: int, title: str, message: str = "") -> None:
+    def merge(self, full_name: str, number: int, title: str, message: str = "", force: bool = False) -> None:
+        # force: GitHub lets admins merge past required reviews when the rule allows admin bypass
         self._req("PUT", f"/repos/{full_name}/pulls/{number}/merge",
                   json={"merge_method": "merge", "commit_title": title, "commit_message": message})
 

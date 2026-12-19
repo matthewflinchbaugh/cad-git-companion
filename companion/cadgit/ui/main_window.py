@@ -356,6 +356,7 @@ class MainWindow(QMainWindow):
             m.addSeparator()
             a("Lock", "lock")
             a("Unlock", "unlock")
+            a("Break someone else's lock (approvers)", "break_lock")
         if folders:
             if files:
                 m.addSeparator()

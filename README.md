@@ -13,6 +13,15 @@ macOS and Linux, plus a plugin for [SolidCraft](https://github.com/tangency-labs
 - **Approvals:** when the main branch is protected, saves go to your own branch as a change request.
   Approvers see before-and-after previews and approve the change to update main, or send it back with a note.
 - **Remove from this computer:** delete your downloaded copy. The project stays on the server.
+- **Nobody undoes anyone else's work:** a save is refused when someone saved a newer version of the file after
+  you got your copy. You choose to save yours as a copy beside theirs, or take the latest (yours is kept aside).
+  CAD files are locked before saving, and a file someone else has locked can't be saved.
+- **Approvals that can't roll work back:** changes that conflict, or were made from an older version, are flagged
+  and can't be approved until they're redone. Approvers can approve their own changes where the server allows it
+  (Gitea/Forgejo admins; GitHub admin bypass; GitLab approval rules), and break forgotten locks. Locks unused
+  for 7 days are released (configurable).
+- **Stays up to date:** the app checks this repo's GitHub releases, installs newer versions by itself and
+  restarts (turn off in Settings). `--update` does the same from a script.
 - **Big repos, one folder at a time:** for a repo with folders, pick the folders to download (with sizes,
   at any depth). The rest stays on the server. The Files tab is a searchable folder tree, and right-clicking
   a folder downloads it or removes it from this computer.

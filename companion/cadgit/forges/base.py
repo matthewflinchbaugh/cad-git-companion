@@ -127,7 +127,7 @@ class Forge:
         """event: APPROVED | REQUEST_CHANGES | COMMENT"""
         raise ForgeError(f"{self.label} has no reviews.")
 
-    def merge(self, full_name: str, number: int, title: str, message: str = "") -> None:
+    def merge(self, full_name: str, number: int, title: str, message: str = "", force: bool = False) -> None:
         raise ForgeError(f"{self.label} has no pull requests.")
 
     def comment(self, full_name: str, number: int, body: str) -> None:
@@ -150,7 +150,18 @@ class Forge:
                              auth=self.lfs_auth(), timeout=20)
             if r.status_code != 200:
                 return []
-            return [{"path": l["path"], "owner": (l.get("owner") or {}).get("name", ""), "locked_at": l.get("locked_at", "")}
-                    for l in r.json().get("locks", [])]
+            return [{"path": l["path"], "owner": (l.get("owner") or {}).get("name", ""), "locked_at": l.get("locked_at", ""),
+                     "id": str(l.get("id", ""))} for l in r.json().get("locks", [])]
         except (requests.RequestException, ValueError):
             return []
+
+    def force_unlock(self, full_name: str, lock_id: str) -> None:
+        """Release anyone's lock (the server decides whether you may)."""
+        try:
+            r = requests.post(f"{self.lfs_url(full_name)}/locks/{lock_id}/unlock", auth=self.lfs_auth(), timeout=20,
+                              headers={"Accept": "application/vnd.git-lfs+json",
+                                       "Content-Type": "application/vnd.git-lfs+json"}, json={"force": True})
+        except requests.RequestException as e:
+            raise ForgeError(f"Can't reach {self.server}: {e}") from e
+        if r.status_code not in (200, 201):
+            raise ForgeError(f"Unlock refused ({r.status_code}): {r.text[:150]}")

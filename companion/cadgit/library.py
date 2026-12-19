@@ -11,13 +11,23 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .config import CAD_SUFFIXES, Settings, config_dir
+from .config import _LFS_LOCKABLE, CAD_SUFFIXES, Settings, config_dir
 from . import forges
 from .forges import ForgeError, Repo
 
-GiteaError = ForgeError
+ForgeError = ForgeError
 from .gitops import TOP_FILES, Git, GitError, Status
 from . import references as refs_mod
+
+
+class SaveBlocked(Exception):
+    """A save that would overwrite someone else's newer work, or touch a file someone else has locked."""
+
+    def __init__(self, stale: list[dict], locked: list[dict]):
+        self.stale, self.locked = stale, locked
+        lines = [f"{s['path']}: a newer version was saved by {s['who'] or 'someone'} on {s['when']}" for s in stale]
+        lines += [f"{l['path']}: locked by {l['owner']}" for l in locked]
+        super().__init__("Not saved, to protect other people's work:\n" + "\n".join(lines))
 
 
 class LibraryError(Exception):
@@ -90,7 +100,7 @@ class Library:
         repos = self.forge.repos_visible()
         try:
             orgs = [o["username"] for o in self.forge.all_orgs()]
-        except GiteaError:
+        except ForgeError:
             orgs = []
         org_set = {o.lower() for o in orgs}
         entries: dict[str, RepoEntry] = {}
@@ -325,18 +335,93 @@ class Library:
             return False
         return not self.forge.can_push(e.repo.full_name, "main")
 
+    def check_save(self, e: RepoEntry, paths: list[Path] | None = None) -> list[str]:
+        """Refuse a save that would undo a newer version on main (you started from an older copy) or touch a CAD
+        file someone else has locked. CAD files you change but haven't locked get locked for you first."""
+        main = e.repo.default_branch or "main"
+        self.git.run(e.local, "fetch", "origin", main, check=False)
+        unmerged = self.git.run(e.local, "diff", "--name-only", "--diff-filter=U", check=False).split()
+        if unmerged:
+            raise LibraryError("These files are half-merged and can't be saved until that's sorted out:\n"
+                               + "\n".join(unmerged) + "\n\nUse Take the latest, or ask an Approver for help.")
+        if paths:
+            rels = [p.relative_to(e.local).as_posix() for p in paths]
+        else:
+            rels = [r.replace("deleted: ", "") for r in self.changed_files(e)]
+        base = self.git.run(e.local, "merge-base", "HEAD", f"origin/{main}", check=False).strip()
+        stale, locked, to_lock = [], [], []
+        locks = {l["path"]: l for l in self.forge.locks(e.repo.full_name)}
+        for rel in rels:
+            existed = bool(base) and bool(self.git.run(e.local, "rev-parse", "--verify", "--quiet", f"{base}:{rel}",
+                                                       check=False).strip())
+            if existed and self.git.run(e.local, "diff", "--name-only", base, f"origin/{main}", "--", rel, check=False).strip():
+                who, when, msg = (self.git.run(e.local, "log", "-1", "--format=%an%x09%ad%x09%s", "--date=format:%Y-%m-%d %H:%M",
+                                               f"origin/{main}", "--", rel, check=False).strip().split("\t") + ["", "", ""])[:3]
+                stale.append({"path": rel, "who": who, "when": when, "message": msg})
+            if Path(rel).suffix.lower() in _LFS_LOCKABLE and existed:
+                owner = (locks.get(rel) or {}).get("owner", "")
+                if owner and owner != self.login:
+                    locked.append({"path": rel, "owner": owner})
+                elif not owner:
+                    to_lock.append(rel)
+        if stale or locked:
+            raise SaveBlocked(stale, locked)
+        taken = []
+        for rel in to_lock:
+            try:
+                self.git.lock(e.local, rel)
+                taken.append(rel)
+            except GitError as err:
+                if not self.forge.has(forges.PULLS) and any(w in str(err).lower() for w in ("not supported", "404", "locking")):
+                    continue   # plain git server without lock support: save without a lock
+                raise LibraryError(f"Couldn't lock {rel} before saving: {err}")
+        return taken
+
+    def save_as_copy(self, e: RepoEntry, rel: str) -> str:
+        """Keep my edited version beside the newer one: rename mine to '<name> (<me> <date>)<ext>', then
+        put the file back as it was so pulling brings in the newer version."""
+        import datetime
+        src = e.local / rel
+        stamp = datetime.date.today().isoformat()
+        dst = src.with_name(f"{src.stem} ({self.login} {stamp}){src.suffix}")
+        n = 2
+        while dst.exists():
+            dst = src.with_name(f"{src.stem} ({self.login} {stamp} {n}){src.suffix}")
+            n += 1
+        src.rename(dst)
+        self.git.run(e.local, "checkout", "--", rel, check=False)
+        return dst.relative_to(e.local).as_posix()
+
+    def discard_mine(self, e: RepoEntry, rel: str) -> str:
+        """Drop my edit of rel (kept in <library>/_discarded just in case) and take the latest."""
+        import datetime
+        import shutil
+        src = e.local / rel
+        keep = self.settings.library_path / "_discarded" / datetime.datetime.now().strftime("%Y%m%d-%H%M%S") / e.repo.full_name / rel
+        keep.parent.mkdir(parents=True, exist_ok=True)
+        if src.exists():
+            shutil.copy2(src, keep)
+        self.git.run(e.local, "checkout", "--", rel, check=False)
+        return str(keep)
+
     def commit(self, e: RepoEntry, message: str, paths: list[Path] | None = None) -> str | bool:
         """Commit and push. Returns False (nothing to commit), "pushed" (main updated) or "proposed"
         (on the work branch, in a change request waiting for approval)."""
         message = message.strip()
         if not message:
             raise LibraryError("Say what changed before committing.")
+        taken = self.check_save(e, paths)
         approval = self.needs_approval(e)
         branch = self.work_branch() if approval else "main"
         with self._guard(e):
             done = self.git.commit_and_push(e.local, message, paths, branch=branch)
         e.status = self.git.status(e.local)
         if not approval:
+            for rel in taken:   # locked only for this save: free it again now main has it
+                try:
+                    self.git.unlock(e.local, rel)
+                except GitError:
+                    pass
             return "pushed" if done else False
         rels = [str(p.relative_to(e.local)) for p in (paths or [])]
         pr = self.forge.open_pull_from(e.repo.full_name, branch)
@@ -380,7 +465,7 @@ class Library:
             full, _, num = key.partition("#")
             try:
                 pr = self.forge.pull(full, int(num))
-            except (GiteaError, ValueError):
+            except (ForgeError, ValueError):
                 keep[key] = rels
                 continue
             if pr.get("state") == "open":
@@ -401,7 +486,7 @@ class Library:
     def _safe_reviews(self, full: str, n: int) -> list[dict]:
         try:
             return self.forge.pull_reviews(full, n)
-        except GiteaError:
+        except ForgeError:
             return []
 
     # --- thumbnails ---------------------------------------------------------------------------
@@ -452,7 +537,7 @@ class Library:
                 continue
             try:
                 pulls = self.forge.pulls(e.repo.full_name, "open")
-            except GiteaError:
+            except ForgeError:
                 continue
             for p in pulls:
                 author = (p.get("user") or {}).get("login", "")
@@ -471,13 +556,39 @@ class Library:
                     "base": p.get("merge_base") or (p.get("base") or {}).get("sha") or "main",
                     "mergeable": p.get("mergeable", True),
                     "mine": author == self.login,
-                    "can_approve": author != self.login and self._can_approve(e.repo.full_name),
+                    "can_approve": self._can_approve(e.repo.full_name),
+                    "self_approve": author == self.login and self._can_approve(e.repo.full_name),
                     "status": ("sent back" if sent_back else "approved" if approved else "waiting for approval"),
                     "notes": "\n".join(f"{r.get('user', {}).get('login', '')}: {r.get('body', '')}"
                                         for r in sent_back if r.get("body")),
                 })
+        for c in out:
+            c["problems"] = self.change_problems(c) if c["can_approve"] and c["status"] != "sent back" else []
         out.sort(key=lambda c: c["updated"], reverse=True)
         return out
+
+    def change_problems(self, c: dict) -> list[str]:
+        """Why a change can't safely go into main: it conflicts, or it started from an older version of a file
+        that someone else has since changed on main (approving would roll their work back)."""
+        problems = []
+        if c.get("mergeable") is False:
+            problems.append("It conflicts with newer changes on main.")
+        base = c.get("base") or ""
+        if base and base != "main":
+            try:
+                files = self.forge.pull_files(c["repo"], c["number"])
+                old = {t["path"]: t["sha"] for t in self.forge.tree(c["repo"], base)}
+                now = {t["path"]: t["sha"] for t in self.forge.tree(c["repo"], "main")}
+            except ForgeError:
+                return problems
+            for f in files:
+                path = f.get("previous_filename") or f["filename"]
+                if f.get("status") == "added" or path not in old:
+                    continue
+                if old.get(path) != now.get(path):
+                    problems.append(f"{path} was changed on main after this change was started. Approving would "
+                                    "undo that. Send it back so the author starts from the latest.")
+        return problems
 
     def change_files(self, c: dict) -> list[dict]:
         return [{"path": f["filename"], "status": f.get("status", ""), "old": f.get("previous_filename") or f["filename"]}
@@ -495,12 +606,50 @@ class Library:
             tmp.replace(out)
         return out
 
+    def changed_files(self, e: RepoEntry) -> list[str]:
+        """Every new, changed or deleted file in the downloaded copy (what Save changes will commit)."""
+        out = []
+        for line in self.git.run(e.local, "status", "--porcelain", "--untracked-files=all").splitlines():
+            path = line[3:].strip().strip('"')
+            if " -> " in path:
+                path = path.split(" -> ", 1)[1]
+            if path and not path.startswith("_bridge/"):
+                out.append(("deleted: " if line[:2].strip() == "D" else "") + path)
+        return out
+
     def approve(self, c: dict, note: str = "") -> str:
         if not c.get("can_approve"):
-            raise LibraryError("Only people allowed to approve in this project can approve, and not their own changes.")
+            raise LibraryError("Only people allowed to approve in this project can approve changes.")
+        problems = self.change_problems(c)
+        if problems:
+            raise LibraryError("Not approved:\n" + "\n".join(problems))
+        if c.get("self_approve"):
+            # platforms never count an approval of your own change; an approver merges it as an override
+            self.forge.comment(c["repo"], c["number"], f"Self-approved by {self.login}." + (f"\n\n{note}" if note else ""))
+            try:
+                self.forge.merge(c["repo"], c["number"], c["title"] + " (self-approved)", note, force=True)
+            except ForgeError as err:
+                raise LibraryError("The server didn't let you merge your own change (that needs admin rights "
+                                   f"on the project). Ask another approver.\n\n{err}")
+            self._release_change_locks(c)
+            return f"{c['repo']}: self-approved, main updated."
         self.forge.review(c["repo"], c["number"], "APPROVED", note or "Approved")
         self.forge.merge(c["repo"], c["number"], c["title"], note)
+        self._release_change_locks(c)
         return f"{c['repo']}: approved, main updated."
+
+    def _release_change_locks(self, c: dict) -> None:
+        """Once a change is in main, its author's locks on those files are released."""
+        try:
+            paths = {f["filename"] for f in self.forge.pull_files(c["repo"], c["number"])}
+            for l in self.forge.locks(c["repo"]):
+                if l["path"] in paths and l["owner"] == c["author"]:
+                    try:
+                        self.forge.force_unlock(c["repo"], l["id"])
+                    except ForgeError:
+                        pass
+        except ForgeError:
+            pass
 
     def send_back(self, c: dict, note: str) -> str:
         if not note.strip():
@@ -511,6 +660,42 @@ class Library:
     def withdraw(self, c: dict) -> str:
         self.forge.edit_pull(c["repo"], c["number"], state="closed")
         return f"{c['repo']}: change request withdrawn."
+
+    def is_approver(self, e: RepoEntry) -> bool:
+        return self.forge.has(forges.APPROVALS) and self._can_approve(e.repo.full_name)
+
+    def break_lock(self, e: RepoEntry, rel: str) -> str:
+        """An Approver releases someone else's lock (they left, or forgot it)."""
+        if not self.is_approver(e):
+            raise LibraryError("Only approvers can break someone else's lock.")
+        lock = next((l for l in self.forge.locks(e.repo.full_name) if l["path"] == rel), None)
+        if not lock:
+            return f"{rel} isn't locked."
+        self.forge.force_unlock(e.repo.full_name, lock["id"])
+        return f"Released {lock['owner']}'s lock on {rel}."
+
+    def expire_locks(self, days: int) -> list[str]:
+        """Release locks older than `days` in repos where I'm an Approver. Returns what was released."""
+        import datetime
+        if days <= 0:
+            return []
+        cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)
+        out = []
+        for e in list(self.entries.values()):
+            if e.repo.fork or not self.is_approver(e):
+                continue
+            for l in self.forge.locks(e.repo.full_name):
+                try:
+                    when = datetime.datetime.fromisoformat(l["locked_at"].replace("Z", "+00:00"))
+                except (ValueError, KeyError, AttributeError):
+                    continue
+                if when < cutoff:
+                    try:
+                        self.forge.force_unlock(e.repo.full_name, l["id"])
+                        out.append(f"{e.repo.full_name}/{l['path']} ({l['owner']}, locked {when:%Y-%m-%d})")
+                    except ForgeError:
+                        pass
+        return out
 
     def lock_file(self, e: RepoEntry, rel: str) -> str:
         self.ensure_cloned(e)

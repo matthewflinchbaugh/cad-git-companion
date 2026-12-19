@@ -289,7 +289,8 @@ class GitLab(Forge):
         self.comment(full_name, number, body)
         return {"state": "COMMENT", "body": body}
 
-    def merge(self, full_name: str, number: int, title: str, message: str = "") -> None:
+    def merge(self, full_name: str, number: int, title: str, message: str = "", force: bool = False) -> None:
+        # force: GitLab merges your own MR when the project's approval rules allow it
         msg = f"{title}\n\n{message}".strip() if message else title
         self._req("PUT", f"{self._mrs(full_name)}/{number}/merge", json={"merge_commit_message": msg})
 

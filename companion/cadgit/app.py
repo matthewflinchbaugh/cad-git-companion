@@ -14,12 +14,12 @@ from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Qt, Signal, 
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox, QSystemTrayIcon
 
-from . import __version__
+from . import __version__, updater
 from .config import APP_NAME, CAD_SUFFIXES, Settings, clear_token, get_token, set_token
 from . import forges
 from .forges import ForgeError
 from .gitops import check_tools
-from .library import Library, LibraryError, RepoEntry
+from .library import Library, LibraryError, RepoEntry, SaveBlocked
 from .solidcraft import Control, Listener, SolidCraftError
 from .ui.file_tree import FolderPicker
 from .ui.dialogs import CommitDialog, NewRepoDialog, PullRequestDialog, SettingsDialog, SignInDialog
@@ -117,6 +117,7 @@ class Controller(QObject):
 
     # --- start ------------------------------------------------------------------------------
     def start(self):
+        self.start_updates()
         self.offer_installs()
         problems = check_tools()
         if problems:
@@ -209,7 +210,8 @@ class Controller(QObject):
         m = QMenu()
         for text, fn in (("Open library", self.show_window), ("Approvals", lambda: self.on_action("approvals", {})),
                          ("Sync all downloaded", self.sync_all),
-                         ("Settings", lambda: self.on_action("settings", {})), (None, None), ("Quit", self.quit)):
+                         ("Settings", lambda: self.on_action("settings", {})),
+                         ("Check for updates", lambda: self.check_update(manual=True)), (None, None), ("Quit", self.quit)):
             if text is None:
                 m.addSeparator()
                 continue
@@ -220,6 +222,58 @@ class Controller(QObject):
         self.tray.setToolTip(APP_NAME)
         self.tray.activated.connect(lambda r: self.show_window() if r == QSystemTrayIcon.Trigger else None)
         self.tray.show()
+
+    # --- updating the app itself ----------------------------------------------------------------
+    def start_updates(self):
+        """Check now and every few hours; install whatever is newer as soon as nothing is in progress."""
+        self.update_timer = QTimer(self.app)
+        self.update_timer.timeout.connect(self.check_update)
+        self.update_timer.start(4 * 3600 * 1000)
+        QTimer.singleShot(30_000, self.check_update)
+
+    def check_update(self, manual: bool = False):
+        if not updater.packaged():
+            if manual:
+                self.notify("Updates", "Running from source: updates come from git, not releases.")
+            return
+        if not manual and not self.settings.extra.get("auto_update", True):
+            return
+        token = get_token(self.settings.username) if self.settings.username else None
+
+        def work():
+            rel = updater.latest(token)
+            if not rel:
+                return None
+            return rel, updater.download(rel, token)
+
+        def done(r):
+            if not r:
+                if manual:
+                    self.notify("Up to date", updater.describe())
+                return
+            rel, new = r
+            self.ready_update = (rel, new)
+            self.install_when_idle()
+
+        def failed(err):
+            if manual:
+                self.notify("Update failed", str(err), error=True)
+        self.job("Checking for updates", work, done, quiet=True, on_error=failed)
+
+    def install_when_idle(self):
+        """Swap in the new version once no download, save or dialog is in progress."""
+        rel, new = self.ready_update
+        busy = self.pool.activeThreadCount() > 0 or QApplication.activeModalWidget() is not None
+        if busy:
+            QTimer.singleShot(60_000, self.install_when_idle)
+            return
+        try:
+            updater.apply(new)
+        except updater.UpdateError as err:
+            self.notify("Update ready, not installed", str(err), error=True)
+            return
+        self.notify("Updating", f"Installing version {rel['version']}. The app restarts in a few seconds.")
+        QTimer.singleShot(1500, self.quit)
 
     def show_window(self):
         self.win.show()
@@ -237,7 +291,7 @@ class Controller(QObject):
         self.tray.showMessage(title, text[:400], QSystemTrayIcon.Critical if error else QSystemTrayIcon.Information, 6000)
         self.win.statusBar().showMessage(f"{title}: {text}"[:300], 10000)
 
-    def job(self, label: str, fn, done=None, quiet: bool = False):
+    def job(self, label: str, fn, done=None, quiet: bool = False, on_error=None):
         if not quiet:
             self.win.statusBar().showMessage(label + "…")
 
@@ -246,7 +300,9 @@ class Controller(QObject):
 
         def cb(result, err):
             self._live.discard(sig)
-            if err:
+            if err and on_error:
+                on_error(err)
+            elif err:
                 self.notify(label + " failed", err, error=True)
             elif done:
                 done(result)
@@ -284,10 +340,19 @@ class Controller(QObject):
     def load_changes(self):
         def work():
             released = self.lib.release_finished_locks()
+            days = int(self.settings.extra.get("lock_expiry_days", 7))
+            expired = []
+            if time.time() - self.__dict__.get("_last_expiry", 0) > 3600:
+                self.__dict__["_last_expiry"] = time.time()
+                expired = self.lib.expire_locks(days)
+            self.__dict__["_expired"] = (days, expired)
             return self.lib.change_requests(), released
 
         def done(r):
             self.changes, released = r
+            days, expired = self.__dict__.pop("_expired", (0, []))
+            if expired:
+                self.notify("Old locks released", f"Locks older than {days} days:\n" + "\n".join(expired[:8]))
             waiting = [c for c in self.changes if c["can_approve"] and c["status"] != "sent back"]
             self.win.set_approvals_count(len(waiting))
             if released:
@@ -522,7 +587,59 @@ class Controller(QObject):
         def done(changed):
             self.report_commit(e, changed, message)
             self.after_change(e)
-        self.job(f"Committing to {e.repo.full_name}", lambda: self.lib.commit(e, message, paths + steps), done)
+        self.safe_commit(e, message, paths + steps, done)
+
+    def safe_commit(self, e: RepoEntry, message: str, paths, done):
+        """Commit, but if it would undo someone's newer version or touch their locked file, stop and ask."""
+        def work():
+            try:
+                return self.lib.commit(e, message, paths)
+            except SaveBlocked as blocked:
+                return blocked
+
+        def finish(r):
+            if isinstance(r, SaveBlocked):
+                self.resolve_blocked(e, r, message, paths, done)
+            else:
+                done(r)
+        self.job(f"Saving to {e.repo.full_name}", work, finish)
+
+    def resolve_blocked(self, e: RepoEntry, b: SaveBlocked, message: str, paths, done):
+        lines = []
+        for s in b.stale:
+            lines.append(f"<b>{s['path']}</b>: <b>{s['who'] or 'someone'}</b> saved a newer version on {s['when']}"
+                         + (f" (“{s['message']}”)" if s.get("message") else "")
+                         + ". Your copy started from an older version, so saving it would undo their change.")
+        for l in b.locked:
+            lines.append(f"<b>{l['path']}</b> is locked by <b>{l['owner']}</b>. Only they can save it until they unlock it.")
+        box = QMessageBox(self.win)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("Not saved")
+        box.setTextFormat(Qt.RichText)
+        box.setText("<br><br>".join(lines))
+        copy = box.addButton("Save mine as a copy", QMessageBox.AcceptRole) if b.stale else None
+        latest = box.addButton("Take the latest (keep mine aside)", QMessageBox.DestructiveRole) if b.stale else None
+        box.addButton("Cancel", QMessageBox.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        stale = [s["path"] for s in b.stale]
+        if copy is not None and clicked is copy:
+            def work():
+                made = [self.lib.save_as_copy(e, rel) for rel in stale]
+                self.lib.pull(e)
+                keep = [p for p in (paths or []) if p.relative_to(e.local).as_posix() not in stale]
+                return made, keep
+            self.job("Saving as a copy", work,
+                     lambda r: self.safe_commit(e, message + " (saved as a copy: " + ", ".join(r[0]) + ")",
+                                                [e.local / m for m in r[0]] + r[1] if paths else None, done))
+        elif latest is not None and clicked is latest:
+            def work():
+                kept = [self.lib.discard_mine(e, rel) for rel in stale]
+                self.lib.pull(e)
+                return kept
+            self.job("Taking the latest", work,
+                     lambda kept: (self.notify("Took the latest", "Your edits were kept aside in:\n" + "\n".join(kept)),
+                                   self.after_change(e)))
 
     def report_commit(self, e: RepoEntry, result, message: str):
         if result == "proposed":
@@ -653,16 +770,28 @@ class Controller(QObject):
             if not e.cloned:
                 self.notify("Not downloaded", "Download the repo first.", error=True)
                 return
-            d = CommitDialog(e.repo.full_name, [f["path"] for f in files] or ["all changed files"], False, False, self.win)
-            if d.exec():
-                paths = [e.local / f["path"] for f in files] or None
-                msg = d.text()
-                self.job("Committing", lambda: self.lib.commit(e, msg, paths),
-                         lambda ch: (self.report_commit(e, ch, msg), self.after_change(e)))
+            def ask(changed):
+                if not changed:
+                    self.notify(e.repo.full_name, "Nothing has changed since the last save.")
+                    return
+                d = CommitDialog(e.repo.full_name, changed, False, False, self.win)
+                if d.exec():
+                    msg = d.text()
+                    self.safe_commit(e, msg, None,   # every changed file
+                                     lambda ch: (self.report_commit(e, ch, msg), self.after_change(e)))
+            self.job("Checking changes", lambda: self.lib.changed_files(e), ask, quiet=True)
         elif name == "open" and e:
             if not files:
                 return
             self.open_in_solidcraft(e, files[0]["path"])
+        elif name == "break_lock" and e and files:
+            rel = files[0]["path"]
+            owner = next((l["owner"] for l in e.locks if l["path"] == rel), "someone")
+            if QMessageBox.question(self.win, "Break lock",
+                                    f"Release {owner}'s lock on {rel}?\n\nIf they're still editing it, their next save "
+                                    "will be refused when someone else saves a newer version first.") == QMessageBox.Yes:
+                self.job("Breaking lock", lambda: self.lib.break_lock(e, rel),
+                         lambda out: (self.notify("Lock released", out), self.load_repo(e)))
         elif name in ("lock", "unlock") and e and files:
             rel = files[0]["path"]
             fn = (lambda: self.lib.lock_file(e, rel)) if name == "lock" else (lambda: self.lib.unlock_file(e, rel))
@@ -931,6 +1060,8 @@ def main():
         print("selftest ok; solidcraft-cli:", preview.find_solidcraft_cli() or "not found",
               "; dwg:", (preview.find_dwg_converter() or ("none",))[0])
         return
+    if "--update" in sys.argv:
+        sys.exit(updater.run_cli(None))
     if "--version" in sys.argv:
         print(__version__)
         return

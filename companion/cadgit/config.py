@@ -8,6 +8,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 APP_NAME = "CAD Git Companion"
+# where the app looks for newer versions of itself (updater.py)
+UPDATE_SOURCE = {"kind": "github", "repo": "matthewflinchbaugh/cad-git-companion"}
 APP_ID = "cad-git-companion"
 DEFAULT_SERVER = ""
 KEYRING_SERVICE = APP_ID

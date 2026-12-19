@@ -181,9 +181,11 @@ class Gitea(Forge):
         """event: APPROVED | REQUEST_CHANGES | COMMENT"""
         return self._req("POST", f"/repos/{full_name}/pulls/{number}/reviews", json={"event": event, "body": body})
 
-    def merge(self, full_name: str, number: int, title: str, message: str = "") -> None:
-        self._req("POST", f"/repos/{full_name}/pulls/{number}/merge",
-                  json={"Do": "merge", "MergeTitleField": title, "MergeMessageField": message})
+    def merge(self, full_name: str, number: int, title: str, message: str = "", force: bool = False) -> None:
+        body = {"Do": "merge", "MergeTitleField": title, "MergeMessageField": message}
+        if force:
+            body["force_merge"] = True   # admin override of the approval rule
+        self._req("POST", f"/repos/{full_name}/pulls/{number}/merge", json=body)
 
     def comment(self, full_name: str, number: int, body: str) -> None:
         self._req("POST", f"/repos/{full_name}/issues/{number}/comments", json={"body": body})
