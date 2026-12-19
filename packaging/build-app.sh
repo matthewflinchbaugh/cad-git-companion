@@ -10,7 +10,7 @@ pip install -q . pyinstaller
 NAME="CAD Git Companion"
 VER=$(python -c "import cadgit;print(cadgit.__version__)")
 pyinstaller --noconfirm --clean --windowed --name "$NAME" \
-  --collect-submodules keyring --hidden-import keyring.backends \
+  --collect-submodules keyring --hidden-import keyring.backends --add-data "cadgit/fusion_addin:cadgit/fusion_addin" \
   --distpath ../dist/app --workpath ../build/pyi cadgit/__main__.py
 cd ../dist
 if [[ "$(uname)" == "Darwin" ]]; then

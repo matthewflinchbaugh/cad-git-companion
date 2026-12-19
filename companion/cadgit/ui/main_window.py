@@ -246,11 +246,15 @@ class MainWindow(QMainWindow):
         self.b_commit.clicked.connect(lambda: self.act.emit("commit", self._payload()))
         self.b_open = QPushButton("Open in SolidCraft", objectName="ghost")
         self.b_open.clicked.connect(lambda: self.act.emit("open", self._payload()))
+        from .. import fusion
+        self.b_fusion = QPushButton("Open in Fusion 360", objectName="ghost")
+        self.b_fusion.clicked.connect(lambda: self.act.emit("open_fusion", self._payload()))
+        self.b_fusion.setVisible(fusion.installed())
         self.b_more = QToolButton(objectName="more")
         self.b_more.setText("•••")
         self.b_more.setPopupMode(QToolButton.InstantPopup)
         self.b_more.setMenu(self._more_menu())
-        for b in (self.b_get, self.b_commit, self.b_open):
+        for b in (self.b_get, self.b_commit, self.b_open, self.b_fusion):
             btns.addWidget(b)
         btns.addWidget(self.b_more)
         btns.addStretch(1)
@@ -351,6 +355,7 @@ class MainWindow(QMainWindow):
         files, folders = self.files.selected_files(), self.files.selected_folders()
         if files:
             a("Open in SolidCraft", "open")
+            a("Open in Fusion 360", "open_fusion")
             if any(f["local"] for f in files):
                 a("Download linked files", "fetch_linked")
             m.addSeparator()
@@ -434,7 +439,7 @@ class MainWindow(QMainWindow):
     def _update_buttons(self):
         e = self.current
         has = e is not None
-        for b in (self.b_get, self.b_commit, self.b_open, self.b_more):
+        for b in (self.b_get, self.b_commit, self.b_open, self.b_fusion, self.b_more):
             b.setEnabled(has)
         if has:
             self.b_get.setText("Pull latest" if e.cloned else "Download")

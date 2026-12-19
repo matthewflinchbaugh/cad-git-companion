@@ -14,8 +14,8 @@ from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Qt, Signal, 
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QInputDialog, QMenu, QMessageBox, QSystemTrayIcon
 
-from . import __version__, updater
-from .config import APP_NAME, CAD_SUFFIXES, Settings, clear_token, get_token, set_token
+from . import __version__, fusion, updater
+from .config import APP_NAME, CAD_SUFFIXES, MASTER_SUFFIXES, is_native, is_reference, Settings, clear_token, get_token, set_token
 from . import forges
 from .forges import ForgeError
 from .gitops import check_tools
@@ -79,6 +79,7 @@ class Controller(QObject):
         super().__init__()
         self.app = app
         self.settings = Settings.load()
+        self.sc_docs: dict[str, tuple[str, str]] = {}   # SolidCraft document id -> (repo, library STEP it came from)
         self.pool = QThreadPool.globalInstance()
         self.pool.setMaxThreadCount(4)
         self.lib: Library | None = None
@@ -118,6 +119,12 @@ class Controller(QObject):
     # --- start ------------------------------------------------------------------------------
     def start(self):
         self.start_updates()
+        try:
+            what = fusion.ensure_addin(self.settings.library_path)
+            if what and "CADLibrary.py" in what:
+                self.notify("Fusion add-in installed", "Restart Fusion to get Save to CAD Library (File menu).")
+        except Exception as err:
+            self.notify("Fusion add-in not installed", str(err), error=True)
         self.offer_installs()
         problems = check_tools()
         if problems:
@@ -557,7 +564,20 @@ class Controller(QObject):
         files = [f for f in files if time.time() - self.handled.get(str((e.local / f).resolve()), 0) >= 15]
         if not files:
             return
-        native = [f for f in files if Path(f).suffix.lower() in SC_NATIVE]
+        ref = [f for f in files if is_reference(f)]
+        if ref:
+            self.lib.git.run(e.local, "checkout", "--", *ref, check=False)
+            self.notify("Originals are read only", "Changes to _reference/ files were put back:\n" + "\n".join(ref[:5]),
+                        error=True)
+        natives = [f for f in files if is_native(f) and not is_reference(f)]
+        files = [f for f in files if not is_native(f) and not is_reference(f)]
+        if not files:
+            if natives:
+                self.notify("Saved on this computer only",
+                            "Only STEP files are shared. Use Save & Commit in SolidCraft or Save to CAD Library in "
+                            "Fusion to save the STEP.")
+            return
+        native = natives
         self.prompting = True
         d = CommitDialog(key, files, bool(native) and self.sc_up, self.settings.export_step_on_commit)
         d.setWindowIcon(app_icon())
@@ -784,6 +804,10 @@ class Controller(QObject):
             if not files:
                 return
             self.open_in_solidcraft(e, files[0]["path"])
+        elif name == "open_fusion" and e:
+            if not files:
+                return
+            self.open_in_fusion(e, files[0]["path"])
         elif name == "break_lock" and e and files:
             rel = files[0]["path"]
             owner = next((l["owner"] for l in e.locks if l["path"] == rel), "someone")
@@ -888,6 +912,12 @@ class Controller(QObject):
             path = str(e.local / rel)
             try:
                 self.control.open(path)
+                try:
+                    doc = self.control.info().get("document_id")
+                    if doc:
+                        self.sc_docs[doc] = (e.repo.full_name, rel)
+                except SolidCraftError:
+                    pass
             except SolidCraftError:
                 self.launch_solidcraft(path)
             return path, note, linked
@@ -899,6 +929,46 @@ class Controller(QObject):
             self.report_linked(linked)
             self.after_change(e)
         self.job(f"Opening {rel}", work, done)
+
+    def open_in_fusion(self, e: RepoEntry, rel: str):
+        if not fusion.installed():
+            self.notify("Fusion isn't installed", "Install Autodesk Fusion on this computer first.", error=True)
+            return
+
+        def work():
+            self.lib.ensure_path(e, rel)
+            if self.settings.auto_pull_on_open:
+                try:
+                    self.lib.pull(e)
+                except Exception:
+                    pass
+            linked = {"fetched": [], "missing": []}
+            try:
+                linked = self.lib.fetch_linked(e, rel)
+            except Exception:
+                pass
+            note = ""
+            if self.settings.lock_on_open and not is_reference(rel):
+                try:
+                    self.lib.lock_file(e, rel)
+                except Exception as err:
+                    note = f"Read only: {err}"
+            fusion.ensure_addin(self.settings.library_path)
+            fusion.request_open(self.settings.library_path, e.local / rel)
+            started = False
+            if not fusion.running():
+                fusion.launch()
+                started = True
+            return note, linked, started
+
+        def done(r):
+            note, linked, started = r
+            msg = note or (f"{rel} opens in Fusion" + (" once it has started." if started else "."))
+            msg += " Save it back with File › Save to CAD Library." if not note and not is_reference(rel) else ""
+            self.notify("Opening in Fusion" + (" (read only)" if note else ""), msg, error=bool(note))
+            self.report_linked(linked)
+            self.after_change(e)
+        self.job(f"Opening {rel} in Fusion", work, done)
 
     def launch_solidcraft(self, path: str):
         if sys.platform == "darwin":
@@ -955,6 +1025,40 @@ class Controller(QObject):
             except Exception as err:
                 self.notify("SolidCraft request failed", str(err), error=True)
 
+    def save_step_from_solidcraft(self, info: dict, known, req: dict):
+        """STEP is the master: write the open design back to its library STEP (no folder picking), then share it."""
+        from PySide6.QtWidgets import QFileDialog
+        target = None
+        if known:
+            e = self.lib.entries.get(known[0])
+            if e:
+                target = e.local / known[1]
+        elif info.get("path") and is_native(info["path"]):
+            target = Path(info["path"]).with_suffix(".step")
+        if target is None:
+            got, _ = QFileDialog.getSaveFileName(self.win, "Save STEP into the CAD Library",
+                                                 str(self.settings.library_path), "STEP (*.step *.stp)")
+            if not got:
+                return
+            target = Path(got) if Path(got).suffix.lower() in MASTER_SUFFIXES else Path(got + ".step")
+        hit = self.lib.entry_for_path(str(target))
+        if not hit:
+            self.notify("Not in the library", f"{target} isn't inside a downloaded project in "
+                        f"{self.settings.library_path}.", error=True)
+            return
+        e, rel = hit
+        try:
+            self.lib.busy_paths.add(e.local)
+            self.control.export_step(str(target))
+        except SolidCraftError as err:
+            self.notify("STEP export failed", str(err), error=True)
+            return
+        if info.get("document_id"):
+            self.sc_docs[info["document_id"]] = (e.repo.full_name, rel)
+        self.handled[str(target.resolve())] = time.time()
+        self.pending.get(e.repo.full_name, set()).discard(rel)
+        self.commit_files(e, [target], req.get("message") or "Update", False)
+
     def handle_current(self, a: str, req: dict):
         """Requests about the design open in SolidCraft: its path comes over the control channel."""
         try:
@@ -963,6 +1067,10 @@ class Controller(QObject):
             self.notify("SolidCraft not reachable", str(err), error=True)
             return
         path = info.get("path")
+        known = self.sc_docs.get(info.get("document_id") or "")
+        if a == "commit_current" and (known or not path or is_native(path)):
+            self.save_step_from_solidcraft(info, known, req)
+            return
         if not path:
             self.notify("Not saved yet", "Save the design into a repo folder in your CAD Library first "
                         f"({self.settings.library_path}).", error=True)

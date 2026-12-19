@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .config import _LFS_LOCKABLE, CAD_SUFFIXES, Settings, config_dir
+from .config import _LFS_LOCKABLE, CAD_SUFFIXES, REFERENCE_DIR, Settings, config_dir, is_native, is_reference
 from . import forges
 from .forges import ForgeError, Repo
 
@@ -335,6 +335,42 @@ class Library:
             return False
         return not self.forge.can_push(e.repo.full_name, "main")
 
+    def shareable(self, e: RepoEntry, paths: list[Path] | None) -> list[Path] | None:
+        """STEP is the master: drop native CAD files (they stay on this computer) and refuse changes to the
+        read-only originals in _reference/. None means "every changed file" (after the same filtering)."""
+        rels = ([p.relative_to(e.local).as_posix() for p in paths] if paths
+                else [r.replace("deleted: ", "") for r in self.changed_files(e)])
+        ref = [r for r in rels if is_reference(r)]
+        if ref:
+            self.git.run(e.local, "checkout", "--", *ref, check=False)   # put the originals back as they were
+            raise LibraryError("Files in _reference/ are the read-only originals and can't be changed:\n"
+                               + "\n".join(ref[:8]) + "\n\nThey've been put back. Save a STEP copy instead.")
+        keep = [r for r in rels if not is_native(r)]
+        if not keep:
+            natives = [r for r in rels if is_native(r)]
+            raise LibraryError("Only STEP files are shared. These stay on this computer:\n" + "\n".join(natives[:8])
+                               + "\n\nUse Save & Commit (SolidCraft) or Save to CAD Library (Fusion), "
+                               "which save the STEP for you.")
+        return [e.local / r for r in keep]
+
+    def design_set(self, e: RepoEntry, rel: str) -> list[str]:
+        """Every file of one design: the same name in the same folder in any CAD format, plus its original
+        in _reference/. Locking one locks them all, so nobody edits another format meanwhile."""
+        p = Path(rel)
+        folder = p.parent.as_posix()
+        if is_reference(rel):
+            folder = folder.split("/", 1)[1] if "/" in folder else ""
+        stem = p.stem.lower()
+        homes = {folder, f"{REFERENCE_DIR}/{folder}" if folder and folder != "." else REFERENCE_DIR}
+        homes = {h if h != "." else "" for h in homes}
+        tracked = self.git.run(e.local, "ls-files", "-z", check=False).split("\0") if e.cloned else []
+        def where(x: str) -> str:
+            d = Path(x).parent.as_posix()
+            return "" if d == "." else d
+        out = sorted({x for x in tracked if x and Path(x).stem.lower() == stem
+                      and Path(x).suffix.lower() in _LFS_LOCKABLE and where(x) in homes} | {rel})
+        return out or [rel]
+
     def check_save(self, e: RepoEntry, paths: list[Path] | None = None) -> list[str]:
         """Refuse a save that would undo a newer version on main (you started from an older copy) or touch a CAD
         file someone else has locked. CAD files you change but haven't locked get locked for you first."""
@@ -359,11 +395,12 @@ class Library:
                                                f"origin/{main}", "--", rel, check=False).strip().split("\t") + ["", "", ""])[:3]
                 stale.append({"path": rel, "who": who, "when": when, "message": msg})
             if Path(rel).suffix.lower() in _LFS_LOCKABLE and existed:
-                owner = (locks.get(rel) or {}).get("owner", "")
-                if owner and owner != self.login:
-                    locked.append({"path": rel, "owner": owner})
-                elif not owner:
-                    to_lock.append(rel)
+                for member in self.design_set(e, rel):
+                    owner = (locks.get(member) or {}).get("owner", "")
+                    if owner and owner != self.login:
+                        locked.append({"path": member, "owner": owner})
+                    elif not owner and member not in to_lock:
+                        to_lock.append(member)
         if stale or locked:
             raise SaveBlocked(stale, locked)
         taken = []
@@ -410,6 +447,7 @@ class Library:
         message = message.strip()
         if not message:
             raise LibraryError("Say what changed before committing.")
+        paths = self.shareable(e, paths)
         taken = self.check_save(e, paths)
         approval = self.needs_approval(e)
         branch = self.work_branch() if approval else "main"
@@ -698,16 +736,33 @@ class Library:
         return out
 
     def lock_file(self, e: RepoEntry, rel: str) -> str:
+        """Lock the design: this file and the same design in its other formats (and its _reference original)."""
         self.ensure_cloned(e)
-        try:
-            return self.git.lock(e.local, rel)
-        except GitError as err:
-            if "already created lock" in str(err) or "already locked" in str(err).lower():
-                owner = next((l["owner"] for l in self.forge.locks(e.repo.full_name) if l["path"] == rel), "")
-                if owner == self.login:
-                    return f"{rel} is already locked by you."
-                raise LibraryError(f"{rel} is locked by {owner or 'someone else'}.") from err
-            raise
+        members = self.design_set(e, rel)
+        owners = {l["path"]: l["owner"] for l in self.forge.locks(e.repo.full_name)}
+        theirs = [(m, owners[m]) for m in members if owners.get(m) and owners[m] != self.login]
+        if theirs:
+            raise LibraryError(f"{rel} is locked by {theirs[0][1]}" +
+                               (f" (through {theirs[0][0]})." if theirs[0][0] != rel else "."))
+        done = []
+        for m in members:
+            if owners.get(m) == self.login:
+                continue
+            try:
+                self.git.lock(e.local, m)
+                done.append(m)
+            except GitError as err:
+                if "already" in str(err).lower():
+                    continue
+                for d in done:   # all or nothing
+                    try:
+                        self.git.unlock(e.local, d)
+                    except GitError:
+                        pass
+                raise
+        if not done:
+            return f"{rel} is already locked by you."
+        return f"Locked {rel}" + (f" and {len(members) - 1} other format(s) of it." if len(members) > 1 else ".")
 
     # --- removing a local copy ------------------------------------------------------------
     def removal_risks(self, e: RepoEntry) -> dict:
@@ -744,7 +799,16 @@ class Library:
 
     def unlock_file(self, e: RepoEntry, rel: str, force: bool = False) -> str:
         self.ensure_cloned(e)
-        return self.git.unlock(e.local, rel, force)
+        mine = {l["path"] for l in self.forge.locks(e.repo.full_name) if force or l["owner"] == self.login}
+        out = []
+        for m in self.design_set(e, rel):
+            if m in mine or m == rel:
+                try:
+                    out.append(self.git.unlock(e.local, m, force))
+                except GitError as err:
+                    if m == rel and "no matching locks" not in str(err).lower() and "not locked" not in str(err).lower():
+                        raise
+        return f"Unlocked {rel}" + (f" and {len(out) - 1} other format(s)." if len(out) > 1 else ".")
 
     def create_repo(self, name: str, description: str, owner: str | None) -> RepoEntry:
         org = owner if owner and owner != self.login else None

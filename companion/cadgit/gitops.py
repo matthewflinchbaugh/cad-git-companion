@@ -11,7 +11,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import GITATTRIBUTES
+from .config import GITATTRIBUTES, GITIGNORE
 
 TOP_FILES = "."   # in a folder list: the files at the top of the repo
 
@@ -168,6 +168,7 @@ class Git:
         self.run(dest, "init", "-b", "main")
         self.run(dest, "lfs", "install", "--local")
         (dest / ".gitattributes").write_text(GITATTRIBUTES, "utf-8")
+        (dest / ".gitignore").write_text(GITIGNORE, "utf-8")
         readme = dest / "README.md"
         if not readme.exists():
             readme.write_text(f"# {readme_title}\n", "utf-8")

@@ -34,6 +34,24 @@ GITATTRIBUTES = "\n".join(
 ) + "\n"
 
 
+# STEP is the master: everyone opens and saves the .step. Native files (.sc, .f3d) are not shared,
+# except the originals kept read-only in _reference/ (moved there when the library switched to STEP).
+MASTER_SUFFIXES = {".step", ".stp"}
+NATIVE_SUFFIXES = {".sc", ".solidcraft", ".f3d", ".f3z"}
+REFERENCE_DIR = "_reference"
+GITIGNORE = """# STEP is the master copy everyone edits. SolidCraft and Fusion files stay on your own computer;
+# the original native files are kept read-only in _reference/.
+""" + "\n".join(_ci(e) for e in sorted(NATIVE_SUFFIXES)) + f"\n!/{REFERENCE_DIR}/**\n"
+
+
+def is_reference(rel: str) -> bool:
+    return rel.replace("\\", "/").split("/", 1)[0] == REFERENCE_DIR
+
+
+def is_native(rel: str) -> bool:
+    return Path(rel).suffix.lower() in NATIVE_SUFFIXES
+
+
 def config_dir() -> Path:
     if os.environ.get("CADGIT_CONFIG_DIR"):   # tests and portable installs
         d = Path(os.environ["CADGIT_CONFIG_DIR"])

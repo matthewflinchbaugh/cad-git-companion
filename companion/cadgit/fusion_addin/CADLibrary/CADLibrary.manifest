@@ -1,0 +1,13 @@
+{
+    "autodeskProduct": "Fusion360",
+    "type": "addin",
+    "id": "8D5A2C1E-3B7F-4E21-9C6A-CAD11B4A0001",
+    "author": "CAD Library companion",
+    "description": {
+        "": "Open CAD Library STEP files and save them back to the synced library folder."
+    },
+    "version": "1.0.0",
+    "runOnStartup": true,
+    "supportedOS": "windows|mac",
+    "editEnabled": true
+}

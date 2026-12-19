@@ -13,6 +13,12 @@ macOS and Linux, plus a plugin for [SolidCraft](https://github.com/tangency-labs
 - **Approvals:** when the main branch is protected, saves go to your own branch as a change request.
   Approvers see before-and-after previews and approve the change to update main, or send it back with a note.
 - **Remove from this computer:** delete your downloaded copy. The project stays on the server.
+- **One file everyone edits:** STEP is the master copy. SolidCraft and Fusion files stay on your own computer
+  (each repo has a `.gitignore` for them); originals you want to keep go read-only in `_reference/`.
+  Locking a design locks it in every format, including its `_reference/` original.
+- **Fusion 360 too:** "Open in Fusion 360" next to "Open in SolidCraft". The app installs a small Fusion add-in
+  with a **Save to CAD Library** button (File menu) that exports the STEP straight back to the file it came from
+  and shares it. SolidCraft's Save & Commit does the same, so nobody picks folders by hand.
 - **Nobody undoes anyone else's work:** a save is refused when someone saved a newer version of the file after
   you got your copy. You choose to save yours as a copy beside theirs, or take the latest (yours is kept aside).
   CAD files are locked before saving, and a file someone else has locked can't be saved.

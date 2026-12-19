@@ -8,7 +8,7 @@ py -3 -m venv .venv-build
 $name = "CAD Git Companion"
 $ver = .\.venv-build\Scripts\python -c "import cadgit;print(cadgit.__version__)"
 .\.venv-build\Scripts\pyinstaller --noconfirm --clean --windowed --name $name `
-  --collect-submodules keyring --hidden-import keyring.backends `
+  --collect-submodules keyring --hidden-import keyring.backends --add-data "cadgit\fusion_addin;cadgit\fusion_addin" `
   --distpath ..\dist\app --workpath ..\build\pyi cadgit\__main__.py
 Compress-Archive -Force -Path "..\dist\app\$name" -DestinationPath "..\dist\CAD-Git-Companion-$ver-windows.zip"
 Get-ChildItem ..\dist\*.zip
