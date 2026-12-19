@@ -111,6 +111,11 @@ class Gitea(Forge):
             body["name"] = name
         return _repo(self._req("POST", f"/repos/{full_name}/forks", json=body))
 
+    def blob(self, full_name: str, sha: str) -> bytes | None:
+        import base64
+        d = self._req("GET", f"/repos/{full_name}/git/blobs/{sha}")
+        return base64.b64decode((d or {}).get("content") or "")
+
     def tree(self, full_name: str, ref: str = "main") -> list[dict]:
         """Every file in the repo at ref: [{path, size, type}]."""
         try:

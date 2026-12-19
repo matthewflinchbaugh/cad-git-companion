@@ -150,6 +150,10 @@ class GitLab(Forge):
             d = self._req("GET", f"/projects/{d['id']}")
         return _repo(d)
 
+    def blob(self, full_name: str, sha: str) -> bytes | None:
+        r = self._send("GET", f"/projects/{_pid(full_name)}/repository/blobs/{sha}/raw")
+        return r.content
+
     def tree(self, full_name: str, ref: str = "main") -> list[dict]:
         try:
             items = self._paged(f"/projects/{_pid(full_name)}/repository/tree", {"recursive": "true", "ref": ref})

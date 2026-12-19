@@ -13,6 +13,12 @@ macOS and Linux, plus a plugin for [SolidCraft](https://github.com/tangency-labs
 - **Approvals:** when the main branch is protected, saves go to your own branch as a change request.
   Approvers see before-and-after previews and approve the change to update main, or send it back with a note.
 - **Remove from this computer:** delete your downloaded copy. The project stays on the server.
+- **Big repos, one folder at a time:** for a repo with folders, pick the folders to download (with sizes,
+  at any depth). The rest stays on the server. The Files tab is a searchable folder tree, and right-clicking
+  a folder downloads it or removes it from this computer.
+- **Linked files come along:** opening a file downloads its folder, then the files it links to, even from
+  other repos in your library: SolidCraft linked parts and drawing sources, and multi-file STEP assemblies.
+  Fusion (.f3d) links point at Autodesk's cloud and can't be followed.
 
 CAD Git Companion is not made by or affiliated with the SolidCraft project. It works with SolidCraft
 through SolidCraft's public plugin and control interfaces.
@@ -26,6 +32,7 @@ Add an account under **Account** and pick its platform:
 | Browse, download, save | ✓ | ✓ | ✓ | ✓ (you list the repo addresses) |
 | Large files and file locks (Git LFS) | ✓ | ✓ | ✓ | ✓ if the server supports Git LFS |
 | Previews without downloading | ✓ | ✓ | ✓ | after downloading |
+| Download one folder at a time | ✓ | ✓ | ✓ | whole repo only |
 | Create projects, forks, offer changes | ✓ | ✓ | ✓ (merge requests) | none |
 | Approvals before main | ✓ | ✓ (reviews) | ✓ (some approval rules need a paid GitLab plan) | none |
 

@@ -142,6 +142,11 @@ class GitHub(Forge):
                 time.sleep(1)
         return _repo(d)
 
+    def blob(self, full_name: str, sha: str) -> bytes | None:
+        import base64
+        d = self._req("GET", f"/repos/{full_name}/git/blobs/{sha}")
+        return base64.b64decode(((d or {}).get("content") or "").replace("\n", ""))
+
     def tree(self, full_name: str, ref: str = "main") -> list[dict]:
         try:
             d = self._req("GET", f"/repos/{full_name}/git/trees/{quote(ref, safe='')}", params={"recursive": "1"})

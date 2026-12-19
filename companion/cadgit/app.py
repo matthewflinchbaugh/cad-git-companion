@@ -19,8 +19,9 @@ from .config import APP_NAME, CAD_SUFFIXES, Settings, clear_token, get_token, se
 from . import forges
 from .forges import ForgeError
 from .gitops import check_tools
-from .library import Library, RepoEntry
+from .library import Library, LibraryError, RepoEntry
 from .solidcraft import Control, Listener, SolidCraftError
+from .ui.file_tree import FolderPicker
 from .ui.dialogs import CommitDialog, NewRepoDialog, PullRequestDialog, SettingsDialog, SignInDialog
 from .ui.main_window import MainWindow
 from .ui.approvals import ApprovalsWindow
@@ -610,9 +611,44 @@ class Controller(QObject):
             if d.exec() and d.title.text().strip():
                 self.job("Offering changes", lambda: self.lib.pull_request(e, d.title.text(), d.body.toPlainText()),
                          lambda url: (self.notify("Pull request opened", url), webbrowser.open(url) if url else None))
+        elif name == "pull" and e and not e.cloned:
+            self.choose_folders(e, first=True)
         elif name == "pull" and e:
-            self.job(("Pulling " if e.cloned else "Downloading ") + e.repo.full_name, lambda: self.lib.pull(e),
+            self.job("Pulling " + e.repo.full_name, lambda: self.lib.pull(e),
                      lambda out: (self.notify(e.repo.full_name, out), self.after_change(e)))
+        elif name == "choose_folders" and e:
+            self.choose_folders(e, first=not e.cloned)
+        elif name in ("add_folders", "drop_folders") and e and p.get("folders"):
+            sel = p["folders"]
+
+            def work():
+                cur = self.lib.folders(e) if e.cloned else []
+                if name == "add_folders":
+                    if cur is None:
+                        return "Already downloaded."
+                    new = [c for c in cur if not any(c.startswith(s + "/") for s in sel)] + \
+                          [s for s in sel if not any(s == c or s.startswith(c + "/") for c in cur if c != ".")]
+                else:
+                    if cur is None:   # whole repo here: keep every other top folder
+                        cur = list(self.lib.folder_sizes(e))
+                    new = [c for c in cur if not any(c == s or c.startswith(s + "/") for s in sel)]
+                    if any(any(s.startswith(c + "/") for c in cur) for s in sel):
+                        raise LibraryError("That folder is part of a bigger downloaded folder. "
+                                           "Use Choose folders to download… to untick it.")
+                self.lib.set_folders(e, new)
+                return ("Downloaded " if name == "add_folders" else "Removed from this computer: ") + ", ".join(sel)
+            self.job("Updating folders", work, lambda out: (self.notify(e.repo.full_name, out), self.after_change(e)))
+        elif name == "fetch_linked" and e and files:
+            rels = [f["path"] for f in files if f.get("local")]
+
+            def work():
+                res = {"fetched": [], "missing": []}
+                for rel in rels:
+                    r = self.lib.fetch_linked(e, rel)
+                    res["fetched"] += r["fetched"]
+                    res["missing"] += r["missing"]
+                return res
+            self.job("Downloading linked files", work, lambda r: (self.report_linked(r, always=True), self.after_change(e)))
         elif name == "commit" and e:
             if not e.cloned:
                 self.notify("Not downloaded", "Download the repo first.", error=True)
@@ -665,15 +701,52 @@ class Controller(QObject):
                          lambda out: (self.notify("Removed from this computer", out), self.refresh(keep=e.repo.full_name)))
         self.job("Checking", lambda: self.lib.removal_risks(e), ask, quiet=True)
 
+    def choose_folders(self, e: RepoEntry, first: bool):
+        """Pick the folders of a repo to have on this computer (a repo without folders just downloads)."""
+        def work():
+            return self.lib.files(e), self.lib.has_folders(e)
+
+        def done(r):
+            files, has_folders = r
+            if not has_folders:
+                if first:
+                    self.job("Downloading " + e.repo.full_name, lambda: self.lib.pull(e),
+                             lambda out: (self.notify(e.repo.full_name, out), self.after_change(e)))
+                else:
+                    self.notify(e.repo.full_name, "This project has no folders; it downloads whole.")
+                return
+            d = FolderPicker(e.repo.full_name, files, self.lib.folders(e) if e.cloned else [], self.win)
+            if not d.exec():
+                return
+            chosen = d.chosen()
+            self.job("Downloading " + e.repo.full_name, lambda: self.lib.set_folders(e, chosen),
+                     lambda _: (self.notify(e.repo.full_name, "Everything is here." if chosen is None else
+                                            "Downloaded: " + ", ".join("top files" if c == "." else c for c in chosen)),
+                                self.after_change(e)))
+        self.job("Reading folders", work, done)
+
+    def report_linked(self, r: dict, always: bool = False):
+        if r["missing"]:
+            self.notify("Some linked files are missing",
+                        "Not found on the server or outside the library:\n" + "\n".join(r["missing"][:8]), error=True)
+        elif r["fetched"]:
+            self.notify("Linked files downloaded", "\n".join(r["fetched"][:8]) + (" …" if len(r["fetched"]) > 8 else ""))
+        elif always:
+            self.notify("Linked files", "Everything this file links to is already here.")
+
     def open_in_solidcraft(self, e: RepoEntry, rel: str):
         def work():
-            if not e.cloned:
-                self.lib.ensure_cloned(e)
-            elif self.settings.auto_pull_on_open:
+            fresh = self.lib.ensure_path(e, rel)   # downloads just this file's folder when needed
+            if not fresh and self.settings.auto_pull_on_open:
                 try:
                     self.lib.pull(e)
                 except Exception:
                     pass   # offline or local changes: open what's here
+            linked = {"fetched": [], "missing": []}
+            try:
+                linked = self.lib.fetch_linked(e, rel)
+            except Exception as err:
+                linked["missing"].append(f"(couldn't check links: {err})")
             note = ""
             if self.settings.lock_on_open:
                 try:
@@ -688,12 +761,13 @@ class Controller(QObject):
                 self.control.open(path)
             except SolidCraftError:
                 self.launch_solidcraft(path)
-            return path, note
+            return path, note, linked
 
         def done(r):
-            path, note = r
+            path, note, linked = r
             self.notify("Opened" + (" (read only)" if note.startswith("Read only") else ""), note or path,
                         error=bool(note))
+            self.report_linked(linked)
             self.after_change(e)
         self.job(f"Opening {rel}", work, done)
 

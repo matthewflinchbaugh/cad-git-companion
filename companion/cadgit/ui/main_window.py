@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QFrame, 
 
 from ..config import APP_NAME, CAD_SUFFIXES
 from ..library import RepoEntry
+from .file_tree import FileTree
 from .preview_pane import PreviewPane
 from .theme import ACCENT, chip_colors, is_dark
 
@@ -256,16 +257,11 @@ class MainWindow(QMainWindow):
 
         self.preview = PreviewPane("Preview")
         self.preview.setMinimumHeight(240)
-        self.files = QTableWidget(0, 4)
-        self.files.setHorizontalHeaderLabels(["File", "Size", "State", "Locked by"])
-        self.files.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.files.verticalHeader().hide()
-        self.files.setShowGrid(False)
-        self.files.setAlternatingRowColors(True)
-        self.files.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.files.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.files.cellDoubleClicked.connect(lambda *_: self.act.emit("open", self._payload()))
-        self.files.itemSelectionChanged.connect(lambda: self.act.emit("file_selected", self._payload()))
+        self.files = FileTree()
+        self.files.activated.connect(lambda: self.act.emit("open", self._payload()))
+        self.files.selected.connect(lambda: self.act.emit("file_selected", self._payload()))
+        self.files.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.files.tree.customContextMenuRequested.connect(self._files_menu)
         self.hist = QTableWidget(0, 4)
         self.hist.setHorizontalHeaderLabels(["Date", "Who", "What changed", "Commit"])
         self.hist.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
@@ -320,6 +316,9 @@ class MainWindow(QMainWindow):
             a("Update from original", "update_fork", fork)
             a("Offer changes to original…", "pull_request", fork)
             m.addSeparator()
+        a("Choose folders to download…", "choose_folders", has)
+        a("Download linked files of selected", "fetch_linked", cloned)
+        m.addSeparator()
         a("Lock selected file", "lock", has)
         a("Unlock selected file", "unlock", has)
         m.addSeparator()
@@ -335,9 +334,35 @@ class MainWindow(QMainWindow):
 
     # --- what's selected ----------------------------------------------------------------------
     def _payload(self) -> dict:
-        rows = sorted({i.row() for i in self.files.selectedIndexes()})
-        files = [self.files.item(r, 0).data(Qt.UserRole) for r in rows]
-        return {"entry": self.current, "files": [f for f in files if f]}
+        return {"entry": self.current, "files": self.files.selected_files(), "folders": self.files.selected_folders()}
+
+    def _files_menu(self, pos):
+        it = self.files.tree.itemAt(pos)
+        if it is None or self.current is None:
+            return
+        if not it.isSelected():
+            self.files.tree.setCurrentItem(it)
+        m = QMenu(self)
+
+        def a(text, name):
+            x = QAction(text, m)
+            x.triggered.connect(lambda: self.act.emit(name, self._payload()))
+            m.addAction(x)
+        files, folders = self.files.selected_files(), self.files.selected_folders()
+        if files:
+            a("Open in SolidCraft", "open")
+            if any(f["local"] for f in files):
+                a("Download linked files", "fetch_linked")
+            m.addSeparator()
+            a("Lock", "lock")
+            a("Unlock", "unlock")
+        if folders:
+            if files:
+                m.addSeparator()
+            a("Download this folder" if len(folders) == 1 else "Download these folders", "add_folders")
+            if self.current.cloned:
+                a("Remove from this computer", "drop_folders")
+        m.exec(self.files.tree.viewport().mapToGlobal(pos))
 
     def _card_selected(self, idx: QModelIndex, _prev=None):
         e = idx.data(ENTRY) if idx.isValid() else None
@@ -348,7 +373,7 @@ class MainWindow(QMainWindow):
         self._fill_copies()
         self._update_buttons()
         self._fill_header()
-        self.files.setRowCount(0)
+        self.files.clear()
         self.hist.setRowCount(0)
         self.preview.message("Select a file to preview it.")
         self.act.emit("repo_selected", e)
@@ -388,7 +413,7 @@ class MainWindow(QMainWindow):
             self.current = e
             self._update_buttons()
             self._fill_header()
-            self.files.setRowCount(0)
+            self.files.clear()
             self.hist.setRowCount(0)
             self.act.emit("repo_selected", e)
 
@@ -549,29 +574,10 @@ class MainWindow(QMainWindow):
             return
         self._fill_header()
         self._update_buttons()
-        by_path = {l["path"]: l["owner"] for l in locks}
-        self.files.setRowCount(0)
-        for f in files:
-            r = self.files.rowCount()
-            self.files.insertRow(r)
-            name = QTableWidgetItem(f["path"])
-            name.setData(Qt.UserRole, f)
-            if Path(f["path"]).suffix.lower() in CAD_SUFFIXES:
-                fn = name.font()
-                fn.setBold(True)
-                name.setFont(fn)
-            state = "changed" if f["modified"] else ("" if f["local"] else "on server")
-            owner = by_path.get(f["path"], "")
-            lock_item = QTableWidgetItem(owner)
-            if owner:
-                lock_item.setForeground(QBrush(QColor("#2e9d4a" if owner == self.my_login else "#d64545")))
-            for c, item in enumerate([name, QTableWidgetItem(_size(f["size"])), QTableWidgetItem(state), lock_item]):
-                self.files.setItem(r, c, item)
-        # show the main design straight away
-        for r in range(self.files.rowCount()):
-            if Path(self.files.item(r, 0).text()).suffix.lower() in (".step", ".stp", ".sc"):
-                self.files.selectRow(r)
-                break
+        keep = [f["path"] for f in self.files.selected_files()]
+        self.files.fill(files, locks, self.my_login, e.cloned)
+        if not keep:
+            self.files.select_first((".sc", ".step", ".stp"))   # show the main design straight away
 
     def set_history(self, rows: list[dict]):
         self.hist.setRowCount(0)

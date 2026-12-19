@@ -13,6 +13,8 @@ from pathlib import Path
 
 from .config import GITATTRIBUTES
 
+TOP_FILES = "."   # in a folder list: the files at the top of the repo
+
 
 class GitError(Exception):
     pass
@@ -97,9 +99,9 @@ class Git:
             args += ["-c", f"http.extraHeader=Authorization: Basic {cred}"]
         return args
 
-    def run(self, cwd: Path | None, *args: str, check: bool = True) -> str:
+    def run(self, cwd: Path | None, *args: str, check: bool = True, input: str | None = None) -> str:
         env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
-        r = subprocess.run(self._base() + list(args), cwd=str(cwd) if cwd else None, capture_output=True,
+        r = subprocess.run(self._base() + list(args), cwd=str(cwd) if cwd else None, capture_output=True, input=input,
                            text=True, encoding="utf-8", errors="replace", env=env, **_no_window())
         if check and r.returncode != 0:
             msg = (r.stderr or r.stdout).strip()
@@ -110,10 +112,55 @@ class Git:
         return r.stdout
 
     # --- repo life cycle ---
-    def clone(self, url: str, dest: Path) -> None:
+    def clone(self, url: str, dest: Path, folders: list[str] | None = None) -> None:
+        """Download a repo. With `folders`, only those folders come down (TOP_FILES for the files at the top
+        of the repo): a sparse checkout, so the rest of a big repo stays on the server."""
         dest.parent.mkdir(parents=True, exist_ok=True)
-        self.run(None, "clone", url, str(dest))
+        if folders is None:
+            self.run(None, "clone", url, str(dest))
+            self.ensure_lfs(dest)
+            return
+        self.run(None, "clone", "--no-checkout", url, str(dest))
+        self.run(dest, "lfs", "install", "--local", "--force")
+        self._apply_folders(dest, folders)
+        branch = self.run(dest, "symbolic-ref", "--short", "HEAD", check=False).strip() or "main"
+        r = subprocess.run(self._base() + ["checkout", branch], cwd=str(dest), capture_output=True, text=True,
+                           encoding="utf-8", errors="replace",
+                           env=dict(os.environ, GIT_LFS_SKIP_SMUDGE="1", GIT_TERMINAL_PROMPT="0"), **_no_window())
+        if r.returncode != 0:
+            self.run(dest, "checkout", branch)   # raises with the message
         self.ensure_lfs(dest)
+
+    # --- per-folder (sparse) downloads ---
+    def sparse_folders(self, repo: Path) -> list[str] | None:
+        """The folders downloaded (TOP_FILES = the files at the top), or None when the whole repo is."""
+        if self.run(repo, "config", "--get", "core.sparseCheckout", check=False).strip() != "true":
+            return None
+        return [l for l in self.run(repo, "config", "--get-all", "cadlib.folder", check=False).splitlines() if l]
+
+    def set_folders(self, repo: Path, folders: list[str] | None) -> None:
+        """Download exactly these folders (None: everything). Folders dropped from the list leave the disk."""
+        if folders is None:
+            self.run(repo, "sparse-checkout", "disable")
+            self.run(repo, "config", "--unset-all", "cadlib.folder", check=False)
+            self.run(repo, "config", "--unset", "lfs.fetchinclude", check=False)
+        else:
+            self._apply_folders(repo, folders)
+        self.ensure_lfs(repo)
+
+    def _apply_folders(self, repo: Path, folders: list[str]) -> None:
+        folders = sorted({f.strip("/") for f in folders if f.strip("/")})
+        top = [l for l in self.run(repo, "ls-tree", "--name-only", "--full-tree", "HEAD", check=False).splitlines()
+               if l and self.run(repo, "cat-file", "-t", f"HEAD:{l}", check=False).strip() == "blob"]
+        keep = [".gitattributes", "README.md"] + (top if TOP_FILES in folders else [])
+        esc = lambda s: re.sub(r"([*?\[\]!#\\])", r"\\\1", s)
+        pats = [f"/{esc(n)}" for n in keep] + [f"/{esc(f)}/" for f in folders if f != TOP_FILES]
+        self.run(repo, "sparse-checkout", "set", "--no-cone", "--stdin", input="\n".join(pats) + "\n")
+        self.run(repo, "config", "--unset-all", "cadlib.folder", check=False)
+        for f in folders:
+            self.run(repo, "config", "--add", "cadlib.folder", f)
+        inc = [n for n in keep] + [f"{f}/**" for f in folders if f != TOP_FILES]
+        self.run(repo, "config", "lfs.fetchinclude", ",".join(i.replace(",", "?") for i in inc))
 
     def init_new(self, url: str, dest: Path, readme_title: str) -> None:
         """A new repo: .gitattributes for LFS and locking, a README, pushed as main."""
@@ -133,8 +180,9 @@ class Git:
         """Set up Git LFS in the repo and download every large file; placeholders left behind are an error."""
         self.run(repo, "lfs", "install", "--local", "--force")
         self.run(repo, "lfs", "pull")
-        missing = [l.split(" ", 2)[-1] for l in self.run(repo, "lfs", "ls-files", check=False).splitlines()
-                   if " - " in l]   # "-" = only the pointer is here; "*" = the real file
+        rows = [l.split(" ", 2) for l in self.run(repo, "lfs", "ls-files", check=False).splitlines()]
+        missing = [r[2] for r in rows if len(r) == 3 and r[1] == "-"]   # "-" = only the pointer; "*" = the real file
+        missing = [m for m in missing if (repo / m).is_file()]   # left out of a per-folder download: fine
         if missing:
             raise GitError("These files are still placeholders (not downloaded): " + ", ".join(missing[:5]))
 

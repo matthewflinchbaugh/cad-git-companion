@@ -16,7 +16,8 @@ from . import forges
 from .forges import ForgeError, Repo
 
 GiteaError = ForgeError
-from .gitops import Git, GitError, Status
+from .gitops import TOP_FILES, Git, GitError, Status
+from . import references as refs_mod
 
 
 class LibraryError(Exception):
@@ -118,21 +119,25 @@ class Library:
                           key=lambda e: (e.repo.owner.lower(), e.repo.name.lower()))
 
     def files(self, e: RepoEntry) -> list[dict]:
-        """Files of a repo: from disk when downloaded (with local changes), else from the server."""
+        """Every file of a repo: what's on disk (with local changes) plus, when only some folders are
+        downloaded or nothing is, what's still only on the server."""
+        out: dict[str, dict] = {}
+        sparse = e.cloned and self.folders(e) is not None
         if e.cloned:
             modified = set((e.status.modified if e.status else []))
-            out = []
             for f in sorted(e.local.rglob("*")):
                 if not f.is_file() or ".git" in f.relative_to(e.local).parts:
                     continue
                 rel = f.relative_to(e.local).as_posix()
                 if rel in (".gitattributes",):
                     continue
-                out.append({"path": rel, "size": f.stat().st_size, "local": str(f),
-                            "modified": any(m.strip('"').endswith(rel) for m in modified)})
-            return out
-        return [{"path": t["path"], "size": t["size"], "local": None, "modified": False}
-                for t in self.forge.tree(e.repo.full_name) if t["path"] != ".gitattributes"]
+                out[rel] = {"path": rel, "size": f.stat().st_size, "local": str(f),
+                            "modified": any(m.strip('"').endswith(rel) for m in modified)}
+        if (not e.cloned or sparse) and self.forge.has(forges.BROWSE_REMOTE):
+            for t in self.tree(e.repo.full_name):
+                if t["path"] != ".gitattributes" and t["path"] not in out:
+                    out[t["path"]] = {"path": t["path"], "size": t["size"], "local": None, "modified": False}
+        return [out[k] for k in sorted(out, key=lambda p: (p.count("/") == 0, p.lower()))]
 
     def load_locks(self, e: RepoEntry) -> list[dict]:
         e.locks = self.forge.locks(e.repo.full_name)
@@ -151,11 +156,150 @@ class Library:
                 threading.Timer(3.0, lambda: lib.busy_paths.discard(e.local)).start()
         return _G()
 
-    def ensure_cloned(self, e: RepoEntry) -> None:
+    # --- folders inside a repo ------------------------------------------------------------------
+    def tree(self, full_name: str) -> list[dict]:
+        """The server's file list with real sizes: for a large (LFS) file the tree only knows the small pointer,
+        so its size is read from the pointer (cached by blob id)."""
+        import base64
+        from concurrent.futures import ThreadPoolExecutor
+        e = self.entries.get(full_name)
+        tree = self.forge.tree(full_name, (e.repo.default_branch if e else "") or "main")
+        cache_file = config_dir() / "lfs-sizes.json"
+        try:
+            cache = json.loads(cache_file.read_text("utf-8"))
+        except (OSError, ValueError):
+            cache = {}
+        todo = [t for t in tree if 100 <= int(t.get("size") or 0) <= 200 and t.get("sha") and t["sha"] not in cache]
+
+        def size_of(t):
+            try:
+                text = (self.forge.blob(full_name, t["sha"]) or b"").decode("utf-8", "replace")
+                m = re.search(r"^size (\d+)$", text, re.M)
+                return t["sha"], int(m.group(1)) if m and text.startswith("version https://git-lfs") else -1
+            except Exception:
+                return t["sha"], None
+        if todo:
+            with ThreadPoolExecutor(16) as ex:
+                for sha, size in ex.map(size_of, todo):
+                    if size is not None:
+                        cache[sha] = size
+            try:
+                cache_file.write_text(json.dumps(cache), "utf-8")
+            except OSError:
+                pass
+        for t in tree:
+            real = cache.get(t.get("sha", ""))
+            if real is not None and real >= 0:
+                t["size"] = real
+        return tree
+
+    def folder_sizes(self, e: RepoEntry) -> dict[str, int]:
+        """Top-level folders of a repo with their total size (TOP_FILES for the files at the top)."""
+        sizes: dict[str, int] = {}
+        for t in self.tree(e.repo.full_name):
+            path = t["path"]
+            if path in (".gitattributes", "README.md"):
+                continue
+            key = path.split("/", 1)[0] if "/" in path else TOP_FILES
+            sizes[key] = sizes.get(key, 0) + int(t.get("size") or 0)
+        return sizes
+
+    def has_folders(self, e: RepoEntry) -> bool:
+        if not self.forge.has(forges.BROWSE_REMOTE):
+            return False   # plain git: the server can't list files, so download whole
+        return any(k != TOP_FILES for k in self.folder_sizes(e))
+
+    def folders(self, e: RepoEntry) -> list[str] | None:
+        """Folders downloaded, or None when the whole repo is (or it isn't downloaded)."""
+        return self.git.sparse_folders(e.local) if e.cloned else None
+
+    def set_folders(self, e: RepoEntry, folders: list[str] | None) -> None:
+        """Download exactly these folders; dropping a folder with unsaved changes is refused."""
+        if e.cloned:
+            current = self.folders(e)
+            dropping = (set(current) if current is not None else {k for k in self.folder_sizes(e)}) - set(folders or [])
+            if folders is not None and dropping:
+                e.status = self.git.status(e.local)
+                changed = [m for m in (e.status.modified if e.status else [])
+                           if any((m.strip('"').split("/", 1)[0] if "/" in m else TOP_FILES) == d for d in dropping)]
+                if changed:
+                    raise LibraryError("These files have changes that aren't saved to the server: "
+                                       + ", ".join(changed[:5]) + ". Save or discard them first.")
+            with self._guard(e):
+                self.git.set_folders(e.local, folders)
+        else:
+            self.ensure_cloned(e, folders)
+        e.status = self.git.status(e.local)
+
+    def ensure_path(self, e: RepoEntry, rel: str) -> bool:
+        """Make sure the folder holding `rel` is downloaded. True when something new came down."""
+        if not e.cloned:
+            folder = rel.split("/", 1)[0] if "/" in rel else TOP_FILES
+            self.ensure_cloned(e, [folder] if self.has_folders(e) else None)
+            return True
+        current = self.folders(e)
+        if current is None:
+            return False
+        if not any(t["path"] == rel for t in self.tree(e.repo.full_name)):
+            raise LibraryError(f"{rel} isn't in {e.repo.full_name} on the server.")
+        folder = rel.rsplit("/", 1)[0] if "/" in rel else TOP_FILES
+        if folder == TOP_FILES:
+            if TOP_FILES in current:
+                return False
+        elif any(folder == c or folder.startswith(c + "/") for c in current if c != TOP_FILES):
+            return False
+        self.set_folders(e, current + [folder])
+        return True
+
+    def entry_for_path(self, path: Path) -> tuple[RepoEntry | None, str]:
+        """Which library repo a path belongs to (downloaded or not), and the path inside it."""
+        try:
+            rel_lib = path.resolve().relative_to(self.settings.library_path.resolve())
+        except ValueError:
+            return None, ""
+        parts = rel_lib.parts
+        for e in self.entries.values():
+            for f in [e] + e.forks:
+                try:
+                    inner = path.resolve().relative_to(f.local.resolve())
+                    return f, inner.as_posix()
+                except ValueError:
+                    continue
+        return None, "/".join(parts)
+
+    def fetch_linked(self, e: RepoEntry, rel: str, _seen: set | None = None, _depth: int = 0) -> dict:
+        """Download the files `rel` links to (and what they link to), from this repo or others in the library.
+        Returns {"fetched": [...], "missing": [...]} as display paths."""
+        seen = _seen if _seen is not None else set()
+        out = {"fetched": [], "missing": []}
+        src = e.local / rel
+        if _depth > 8 or str(src) in seen or not src.is_file():
+            return out
+        seen.add(str(src))
+        for ref in refs_mod.references(src):
+            owner, inner = self.entry_for_path(ref)
+            label = f"{owner.repo.full_name}/{inner}" if owner else str(ref)
+            if not ref.is_file():
+                if owner is None or not inner:
+                    out["missing"].append(label)
+                    continue
+                try:
+                    self.ensure_path(owner, inner)
+                except (GitError, ForgeError, LibraryError) as err:
+                    out["missing"].append(f"{label} ({err})")
+                    continue
+                (out["fetched"] if ref.is_file() else out["missing"]).append(label)
+            if ref.is_file() and owner is not None:
+                sub = self.fetch_linked(owner, inner, seen, _depth + 1)
+                out["fetched"] += sub["fetched"]
+                out["missing"] += sub["missing"]
+        return out
+
+    def ensure_cloned(self, e: RepoEntry, folders: list[str] | None = None) -> None:
         if e.cloned:
             return
         with self._guard(e):
-            self.git.clone(e.repo.clone_url, e.local)
+            self.git.clone(e.repo.clone_url, e.local, folders)
             if e.repo.fork and e.repo.parent and e.repo.parent in self.entries:
                 self.git.add_upstream(e.local, self.entries[e.repo.parent].repo.clone_url)
         e.status = self.git.status(e.local)

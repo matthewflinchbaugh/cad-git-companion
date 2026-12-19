@@ -68,6 +68,10 @@ class Forge:
     def fork(self, full_name: str, org: str | None = None, name: str | None = None) -> Repo:
         raise ForgeError(f"{self.label} has no forks.")
 
+    def blob(self, full_name: str, sha: str) -> bytes | None:
+        """The raw bytes of a git blob (for a large file: its small LFS pointer). None when not supported."""
+        return None
+
     def tree(self, full_name: str, ref: str = "main") -> list[dict]:
         """Every file at ref: [{path, size, type: "blob", sha}] (sha = git blob id). [] for an empty repo."""
         return []
