@@ -14,6 +14,11 @@ pyinstaller --noconfirm --clean --windowed --name "$NAME" \
   --distpath ../dist/app --workpath ../build/pyi cadgit/__main__.py
 cd ../dist
 if [[ "$(uname)" == "Darwin" ]]; then
+  # Without this key macOS silently blocks connections to servers on the local network (Errno 65).
+  PL="app/$NAME.app/Contents/Info.plist"
+  plutil -replace NSLocalNetworkUsageDescription -string "CAD Git Companion connects to your git server on the local network to sync CAD files." "$PL"
+  plutil -replace CFBundleIdentifier -string "io.github.matthewflinchbaugh.cadgitcompanion" "$PL"
+  codesign --force --deep -s - "app/$NAME.app"
   ditto -c -k --keepParent "app/$NAME.app" "CAD-Git-Companion-$VER-macos-$(uname -m).zip"
 else
   tar -C app -czf "CAD-Git-Companion-$VER-linux-$(uname -m).tar.gz" "$NAME"
