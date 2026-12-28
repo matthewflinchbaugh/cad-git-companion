@@ -38,6 +38,8 @@ def _font(base: QFont, px: int, bold: bool = False) -> QFont:
 
 
 def _status(e: RepoEntry) -> str:
+    if e.new:
+        return "not on server"
     return e.status.label if e.status else ("not downloaded" if not e.cloned else "")
 
 
@@ -326,7 +328,7 @@ class MainWindow(QMainWindow):
         a("Lock selected file", "lock", has)
         a("Unlock selected file", "unlock", has)
         m.addSeparator()
-        a("Show folder", "show_folder", cloned)
+        a("Show folder", "show_folder", cloned or bool(e and e.new))
         a("Open on web", "web", has)
         m.addSeparator()
         a("Remove from this computer…", "remove_local", cloned)
@@ -431,7 +433,8 @@ class MainWindow(QMainWindow):
             return
         self.d_title.setText(e.repo.name)
         kind = f"fork of {e.repo.parent}" if e.repo.fork and e.repo.parent else e.repo.owner
-        where = (f"<br><span>On this computer: {e.local}</span>" if e.cloned
+        where = (f"<br><span>Only on this computer: {e.local}. Add it to share it.</span>" if e.new
+                 else f"<br><span>On this computer: {e.local}</span>" if e.cloned
                  else "<br><span>Not on this computer yet. Download to work on it.</span>")
         desc = f"<br>{e.repo.description}" if e.repo.description else ""
         self.d_sub.setText(f"{kind}{desc}{where}")
@@ -442,7 +445,7 @@ class MainWindow(QMainWindow):
         for b in (self.b_get, self.b_commit, self.b_open, self.b_fusion, self.b_more):
             b.setEnabled(has)
         if has:
-            self.b_get.setText("Pull latest" if e.cloned else "Download")
+            self.b_get.setText("Add as project…" if e.new else "Pull latest" if e.cloned else "Download")
             self.b_commit.setEnabled(e.cloned)
         self._refresh_more()
 
@@ -521,7 +524,7 @@ class MainWindow(QMainWindow):
                 if kind == "owner":
                     cands = [c for c in cands if c.repo.owner == val or (c is not r and r.repo.owner == val)]
                 elif kind == "local":
-                    cands = [c for c in [r] + forks if c.cloned]
+                    cands = [c for c in [r] + forks if c.cloned or c.new]
             for c in cands:
                 if not t or t in c.repo.full_name.lower() or t in (c.repo.description or "").lower():
                     out.append(c)
@@ -581,7 +584,7 @@ class MainWindow(QMainWindow):
         self._fill_header()
         self._update_buttons()
         keep = [f["path"] for f in self.files.selected_files()]
-        self.files.fill(files, locks, self.my_login, e.cloned)
+        self.files.fill(files, locks, self.my_login, e.cloned or e.new)
         if not keep:
             self.files.select_first((".sc", ".step", ".stp"))   # show the main design straight away
 

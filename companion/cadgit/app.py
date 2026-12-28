@@ -19,10 +19,10 @@ from .config import APP_NAME, CAD_SUFFIXES, MASTER_SUFFIXES, is_native, is_refer
 from . import forges
 from .forges import ForgeError
 from .gitops import check_tools
-from .library import Library, LibraryError, RepoEntry, SaveBlocked
+from .library import slug, Library, LibraryError, RepoEntry, SaveBlocked
 from .solidcraft import Control, Listener, SolidCraftError
 from .ui.file_tree import FolderPicker
-from .ui.dialogs import CommitDialog, NewRepoDialog, PullRequestDialog, SettingsDialog, SignInDialog
+from .ui.dialogs import AddFolderDialog, CommitDialog, NewRepoDialog, PullRequestDialog, SettingsDialog, SignInDialog
 from .ui.main_window import MainWindow
 from .ui.approvals import ApprovalsWindow
 from . import preview
@@ -72,6 +72,7 @@ class Events(QObject):
     sc_event = Signal(str, dict)
     sc_state = Signal(bool)
     fs_change = Signal(str)
+    folder_change = Signal()
 
 
 class Controller(QObject):
@@ -105,6 +106,7 @@ class Controller(QObject):
         self.ev.sc_event.connect(self.on_sc_event, Qt.QueuedConnection)
         self.ev.sc_state.connect(self.on_sc_state, Qt.QueuedConnection)
         self.ev.fs_change.connect(self.on_fs_change, Qt.QueuedConnection)
+        self.ev.folder_change.connect(self.look_for_folders, Qt.QueuedConnection)
         self._tray()
         self.listener = Listener(lambda n, p: self.ev.sc_event.emit(n, p), lambda up: self.ev.sc_state.emit(up))
         self.listener.start()
@@ -335,7 +337,8 @@ class Controller(QObject):
             where = self.settings.server or self.lib.forge.label
             self.win.set_connection(f"{self.lib.login} @ {where}", self.sc_up)
             sel = keep or (self.win.current.repo.full_name if self.win.current else None)
-            self.win.set_repos(self.lib.roots(), self.lib.login, sel)
+            self.win.set_repos(self.lib.roots(new=True), self.lib.login, sel)
+            self.offer_new_folders()
             self.load_thumbnails()
             self.write_bridge()
             if first:
@@ -467,7 +470,7 @@ class Controller(QObject):
             pane.message(f"No preview for {Path(rel).suffix or 'this'} files.")
             return
         pane.busy(Path(rel).name)
-        local = e.local / rel if e.cloned else None
+        local = e.local / rel if e.cloned or e.new else None
 
         def work():
             try:
@@ -500,7 +503,12 @@ class Controller(QObject):
 
         class H(FileSystemEventHandler):
             def on_any_event(self, e):
-                if e.is_directory or e.event_type not in ("modified", "created", "moved"):
+                if e.is_directory:
+                    # made, moved in, renamed or deleted: maybe a new project folder
+                    if e.event_type in ("created", "moved", "deleted") and not {".git", "_bridge"} & set(Path(e.src_path).parts):
+                        ev.folder_change.emit()
+                    return
+                if e.event_type not in ("modified", "created", "moved"):
                     return
                 p = getattr(e, "dest_path", None) or e.src_path
                 parts = Path(p).parts
@@ -517,6 +525,67 @@ class Controller(QObject):
     @Slot(str)
     def on_fs_change(self, path: str):
         self.queue_change(path, "disk")
+        if self.lib and not self.lib.entry_for_path(path):
+            self.look_for_folders()
+
+    # --- folders made by hand ---------------------------------------------------------------
+    @Slot()
+    def look_for_folders(self):
+        """Check for new project folders once things have been quiet for a few seconds (files may still be copying)."""
+        if not getattr(self, "_folder_timer", None):
+            self._folder_timer = QTimer(self.app)
+            self._folder_timer.setSingleShot(True)
+            self._folder_timer.timeout.connect(self.scan_folders)
+        self._folder_timer.start(4000)
+
+    def scan_folders(self):
+        if not self.lib or not self.connected:
+            return
+        before = [(x.repo.full_name, str(x.local)) for x in self.lib.fresh]
+
+        def done(found):
+            if [(x.repo.full_name, str(x.local)) for x in found] != before:
+                self.win.set_repos(self.lib.roots(new=True), self.lib.login)
+            self.offer_new_folders()
+        self.job("Looking for new folders", self.lib.new_folders, done, quiet=True)
+
+    def offer_new_folders(self):
+        """Ask once about each new folder; "Not now" leaves it as a card that can be added later."""
+        asked = self.settings.extra.setdefault("asked_folders", [])
+        todo = [x for x in self.lib.fresh if str(x.local) not in asked]
+        if not todo:
+            return
+        if self.prompting:
+            self.look_for_folders()
+            return
+        e = todo[0]
+        asked.append(str(e.local))
+        self.settings.save()
+        self.add_folder(e)
+        self.look_for_folders()   # the next one, if there is another
+
+    def add_folder(self, e: RepoEntry):
+        if not e.local.is_dir():
+            self.look_for_folders()
+            return
+        self.prompting = True
+        d = AddFolderDialog(e.local, e.repo.owner, slug, self.win if self.win.isVisible() else None)
+        d.setWindowIcon(app_icon())
+        ok = d.exec()
+        self.prompting = False
+        if not ok:
+            return
+        name, desc = d.name.text().strip(), d.desc.text().strip()
+
+        def failed(err):
+            self.notify(f"{name} wasn't added", err, error=True)
+            asked = self.settings.extra.setdefault("asked_folders", [])
+            asked.append(str(e.local.with_name(slug(name))))   # it may have been renamed: don't ask again by itself
+            self.settings.save()
+            self.look_for_folders()
+        self.job(f"Adding {name}", lambda: self.lib.add_folder(e, name, desc),
+                 lambda ne: (self.notify("Project added", f"{ne.repo.full_name} is on the server."),
+                             self.refresh(keep=ne.repo.full_name)), on_error=failed)
 
     # --- SolidCraft events --------------------------------------------------------------------
     @Slot(str, dict)
@@ -714,6 +783,8 @@ class Controller(QObject):
             self.win.set_repos(self.lib.roots(), self.lib.login, e.repo.full_name if e else None)
         elif name == "repo_selected" and p:
             self.load_repo(p)
+        elif e and e.new and name not in ("file_selected", "show_folder", "new_repo", "approvals", "thumbs"):
+            self.add_folder(e)   # everything else needs the project to be on the server first
         elif name == "file_selected" and e and files:
             self.show_file_preview(e, files[0])
             if e.cloned:
@@ -832,7 +903,7 @@ class Controller(QObject):
             fn = (lambda: self.lib.lock_file(e, rel)) if name == "lock" else (lambda: self.lib.unlock_file(e, rel))
             self.job(name.title(), fn, lambda out: (self.notify(f"{name.title()}ed", rel), self.load_repo(e)))
         elif name == "show_folder" and e:
-            if e.cloned:
+            if e.cloned or e.new:
                 self.open_folder(e.local)
         elif name == "web" and e:
             webbrowser.open(e.repo.html_url)

@@ -19,6 +19,8 @@ def chip_colors(status: str) -> tuple[QColor, QColor]:
     s = status.lower()
     if "not downloaded" in s:
         return QColor("#e4e7eb" if not is_dark() else "#3a3f46"), QColor("#5b6470" if not is_dark() else "#c3c9d1")
+    if "not on server" in s:
+        return QColor("#fff1d6"), QColor("#9a5b00")
     if "waiting" in s:
         return QColor("#dbe8ff"), QColor("#1f57c3")
     if "changed" in s or "to push" in s or "behind" in s:

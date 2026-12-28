@@ -41,6 +41,7 @@ class RepoEntry:
     status: Status | None = None
     forks: list["RepoEntry"] = field(default_factory=list)
     locks: list[dict] = field(default_factory=list)
+    new: bool = False   # a folder someone made by hand: not a repo on the server yet
 
     @property
     def cloned(self) -> bool:
@@ -62,6 +63,7 @@ class Library:
         self.orgs: list[str] = []
         self.entries: dict[str, RepoEntry] = {}   # full_name -> entry
         self.lock = threading.RLock()
+        self.fresh: list[RepoEntry] = []         # folders that aren't on the server yet
         self.busy_paths: set[Path] = set()       # repos git is writing into right now
 
     # --- connection ---------------------------------------------------------------------------
@@ -121,11 +123,108 @@ class Library:
         with self.lock:
             self.orgs = sorted(orgs, key=str.lower)
             self.entries = entries
+        self.new_folders()
 
-    def roots(self) -> list[RepoEntry]:
-        """Repos that aren't forks of something visible: the main repos, each with its forks."""
+    # --- folders made by hand -------------------------------------------------------------------
+    def _owner_dir(self, owner: str) -> Path:
         with self.lock:
-            return sorted((e for e in self.entries.values() if not (e.repo.parent and e.repo.parent in self.entries)),
+            some = next(iter(self.entries.values()), None)
+        url = some.repo.clone_url if some else (self.forge.server or "") + "/x/y.git"
+        return self.local_path(Repo(f"{owner}/x", owner, "x", "", False, None, url, "", False, "", False)).parent
+
+    def new_folders(self) -> list[RepoEntry]:
+        """Folders with CAD files in them that someone made inside a group folder and that aren't repos yet."""
+        if not self.forge.has(forges.CREATE):
+            return []
+        with self.lock:
+            owners = [o for o in dict.fromkeys(self.orgs + [self.login]) if o]
+            busy = {str(p).lower() for p in self.busy_paths}
+        homes = {o: self._owner_dir(o) for o in owners}
+        taken = {str(h).lower() for h in homes.values()}
+        out = []
+        for owner, home in homes.items():
+            try:
+                kids = sorted(home.iterdir())
+            except OSError:
+                continue
+            for k in kids:
+                low = str(k).lower()
+                if (k.name.startswith((".", "_")) or k.is_symlink() or not k.is_dir() or low in busy
+                        or any(t == low or t.startswith(low + os.sep) for t in taken) or not self._has_cad(k)):
+                    continue
+                r = Repo(f"{owner}/{k.name}", owner, k.name, "", False, None, "", "", False, "", owner != self.login)
+                out.append(RepoEntry(r, k, new=True))
+        with self.lock:
+            self.fresh = out
+        return out
+
+    @staticmethod
+    def _has_cad(folder: Path) -> bool:
+        """At least one CAD file, and no git repo anywhere inside (those are someone's own business)."""
+        found = False
+        for _, dirs, files in os.walk(folder):
+            if ".git" in dirs or ".git" in files:
+                return False
+            found = found or any(Path(f).suffix.lower() in CAD_SUFFIXES and not f.startswith((".", "~")) for f in files)
+        return found
+
+    def _server_empty(self, full_name: str) -> bool:
+        """True for a repo without a single file (left by an earlier try that couldn't upload)."""
+        try:
+            return not self.forge.tree(full_name, "main")
+        except ForgeError as err:
+            return ": 404 " in f"{err} " or ": 409 " in f"{err} "
+
+    def add_folder(self, e: RepoEntry, name: str, description: str = "") -> RepoEntry:
+        """Turn a folder made by hand into a repo: create it on the server and upload what's in the folder."""
+        if not e.local.is_dir():
+            raise LibraryError(f"{e.local} isn't there any more.")
+        owner, want = e.repo.owner, slug(name)
+        with self.lock:
+            clash = next((x for x in self.entries.values() if x.repo.full_name.lower() == f"{owner}/{want}".lower()), None)
+        if clash and not self._server_empty(clash.repo.full_name):
+            raise LibraryError(f"{clash.repo.full_name} already exists on the server. Give the new project another name, "
+                               "or download that project and put the files in it.")
+        old, dst = e.local, e.local.with_name(want)
+        if dst.exists() and not dst.samefile(old):
+            raise LibraryError(f"There is already a folder called {want} next to this one. Choose another name.")
+        with self._guard(RepoEntry(e.repo, old)), self._guard(RepoEntry(e.repo, dst)):
+            try:
+                if old.name != want:
+                    old.rename(dst)   # the folder carries the repo's name, like every other project
+            except OSError as err:
+                raise LibraryError(f"Can't rename the folder to {want}: {err.strerror}. Close any file open from it and "
+                                   "try again.")
+            try:
+                r = clash.repo if clash else self.forge.create_repo(want, description or name,
+                                                               org=owner if owner != self.login else None)
+            except ForgeError:
+                if old.name != want:
+                    dst.rename(old)
+                raise
+            made = RepoEntry(r, self.local_path(r))
+            try:
+                self.git.init_new(r.clone_url, dst, name)
+            except GitError as err:
+                import shutil
+                shutil.rmtree(dst / ".git", ignore_errors=True)   # made a moment ago, holds nothing else
+                with self.lock:
+                    self.entries[r.full_name] = made   # so another try reuses the empty repo
+                raise LibraryError(f"The project was created, but its files couldn't be uploaded. They're all still in "
+                                   f"{dst}; try adding it again.\n\n{err}")
+        made.status = self.git.status(made.local)
+        with self.lock:
+            self.entries[r.full_name] = made
+            self.fresh = [x for x in self.fresh if x is not e]
+        return made
+
+    def roots(self, new: bool = False) -> list[RepoEntry]:
+        """Repos that aren't forks of something visible: the main repos, each with its forks.
+        With `new`, also the folders that aren't on the server yet."""
+        with self.lock:
+            fresh = list(self.fresh) if new else []
+            return sorted(fresh + [e for e in self.entries.values()
+                                   if not (e.repo.parent and e.repo.parent in self.entries)],
                           key=lambda e: (e.repo.owner.lower(), e.repo.name.lower()))
 
     def files(self, e: RepoEntry) -> list[dict]:
@@ -133,7 +232,7 @@ class Library:
         downloaded or nothing is, what's still only on the server."""
         out: dict[str, dict] = {}
         sparse = e.cloned and self.folders(e) is not None
-        if e.cloned:
+        if e.cloned or e.new:
             modified = set((e.status.modified if e.status else []))
             for f in sorted(e.local.rglob("*")):
                 if not f.is_file() or ".git" in f.relative_to(e.local).parts:
@@ -143,14 +242,14 @@ class Library:
                     continue
                 out[rel] = {"path": rel, "size": f.stat().st_size, "local": str(f),
                             "modified": any(m.strip('"').endswith(rel) for m in modified)}
-        if (not e.cloned or sparse) and self.forge.has(forges.BROWSE_REMOTE):
+        if not e.new and (not e.cloned or sparse) and self.forge.has(forges.BROWSE_REMOTE):
             for t in self.tree(e.repo.full_name):
                 if t["path"] != ".gitattributes" and t["path"] not in out:
                     out[t["path"]] = {"path": t["path"], "size": t["size"], "local": None, "modified": False}
         return [out[k] for k in sorted(out, key=lambda p: (p.count("/") == 0, p.lower()))]
 
     def load_locks(self, e: RepoEntry) -> list[dict]:
-        e.locks = self.forge.locks(e.repo.full_name)
+        e.locks = [] if e.new else self.forge.locks(e.repo.full_name)
         return e.locks
 
     # --- actions ------------------------------------------------------------------------------
@@ -261,7 +360,7 @@ class Library:
         self.set_folders(e, current + [folder])
         return True
 
-    def entry_for_path(self, path: Path) -> tuple[RepoEntry | None, str]:
+    def locate(self, path: Path) -> tuple[RepoEntry | None, str]:
         """Which library repo a path belongs to (downloaded or not), and the path inside it."""
         try:
             rel_lib = path.resolve().relative_to(self.settings.library_path.resolve())
@@ -287,7 +386,7 @@ class Library:
             return out
         seen.add(str(src))
         for ref in refs_mod.references(src):
-            owner, inner = self.entry_for_path(ref)
+            owner, inner = self.locate(ref)
             label = f"{owner.repo.full_name}/{inner}" if owner else str(ref)
             if not ref.is_file():
                 if owner is None or not inner:

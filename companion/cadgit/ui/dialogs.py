@@ -4,6 +4,8 @@ import webbrowser
 from pathlib import Path
 
 from PySide6.QtCore import Qt
+import html
+
 from PySide6.QtWidgets import (QSpinBox, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
                                QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget)
 
@@ -193,6 +195,51 @@ class NewRepoDialog(QDialog):
         bb.rejected.connect(self.reject)
         form.addRow(bb)
         self.resize(420, 0)
+
+
+class AddFolderDialog(QDialog):
+    """A folder someone made by hand: make it a project?"""
+
+    def __init__(self, folder, owner: str, slug, parent=None):
+        super().__init__(parent)
+        from ..config import CAD_SUFFIXES, is_native
+        self.setWindowTitle("Add as a new project?")
+        files = [f for f in folder.rglob("*") if f.is_file() and not f.name.startswith(".")]
+        native = [f for f in files if is_native(f.name)]
+        cad = [f for f in files if f.suffix.lower() in CAD_SUFFIXES and f not in native]
+        size = sum(f.stat().st_size for f in files if f not in native) / 1e6
+        text = (f"The folder <b>{html.escape(folder.name)}</b> in <b>{html.escape(owner)}</b> isn't on the server yet.<br>"
+                f"Add it as a new project and upload {len(files) - len(native)} file(s) ({size:.1f} MB)?")
+        if native:
+            text += (f"<br><br>{len(native)} SolidCraft/Fusion file(s) stay on this computer: STEP is the copy that's shared."
+                     + ("" if cad else " <b>There is no STEP file in the folder yet.</b>"))
+        top = QLabel(text)
+        top.setWordWrap(True)
+        self.name = QLineEdit(folder.name)
+        self.desc = QLineEdit()
+        self.note = QLabel()
+        self.note.setWordWrap(True)
+        form = QFormLayout(self)
+        form.addRow(top)
+        form.addRow("Name", self.name)
+        form.addRow("Description", self.desc)
+        form.addRow(self.note)
+        bb = QDialogButtonBox()
+        ok = bb.addButton("Add project", QDialogButtonBox.AcceptRole)
+        bb.addButton("Not now", QDialogButtonBox.RejectRole)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        form.addRow(bb)
+
+        def show(t):
+            ok.setEnabled(bool(t.strip()))
+            s = slug(t)
+            self.note.setText("" if not t.strip() or s == folder.name else
+                              f"The folder will be renamed to <b>{s}</b>. Close any file you have open from it first.")
+            self.setFixedHeight(form.heightForWidth(460) + 8)   # room for the wrapped text
+        self.name.textChanged.connect(show)
+        self.setFixedWidth(460)
+        show(self.name.text())
 
 
 class PullRequestDialog(QDialog):
