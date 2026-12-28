@@ -790,7 +790,15 @@ class Controller(QObject):
             if not e.cloned:
                 self.notify("Not downloaded", "Download the repo first.", error=True)
                 return
-            def ask(changed):
+            def ask(found):
+                changed, unsent = found
+                if not changed and unsent:
+                    if QMessageBox.question(self.win, "Save not sent yet",
+                                            f"Your last save, \"{unsent}\", hasn't reached the server or isn't waiting "
+                                            "for approval.\n\nSend it now?") == QMessageBox.Yes:
+                        self.safe_commit(e, unsent, None,
+                                         lambda ch: (self.report_commit(e, ch, unsent), self.after_change(e)))
+                    return
                 if not changed:
                     self.notify(e.repo.full_name, "Nothing has changed since the last save.")
                     return
@@ -799,7 +807,10 @@ class Controller(QObject):
                     msg = d.text()
                     self.safe_commit(e, msg, None,   # every changed file
                                      lambda ch: (self.report_commit(e, ch, msg), self.after_change(e)))
-            self.job("Checking changes", lambda: self.lib.changed_files(e), ask, quiet=True)
+            def look():
+                changed = self.lib.changed_files(e)
+                return changed, "" if changed else self.lib.unsent_save(e)
+            self.job("Checking changes", look, ask, quiet=True)
         elif name == "open" and e:
             if not files:
                 return

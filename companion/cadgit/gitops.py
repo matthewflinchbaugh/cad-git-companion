@@ -205,11 +205,40 @@ class Git:
         """Work on `name` from now on; uncommitted changes come along."""
         if self.branch(repo) == name:
             return
+        # commits that main refused (or that never got sent) belong to the work branch too
+        stuck = self.branch(repo) == "main" and self.count(repo, "origin/main..main") > 0
         exists = self.run(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{name}", check=False).strip()
         if exists:
             self.run(repo, "switch", name)
+            if stuck:
+                try:
+                    self.run(repo, "merge", "--no-edit", "main")
+                except GitError:
+                    self.run(repo, "merge", "--abort", check=False)
+                    self.run(repo, "switch", "main", check=False)
+                    raise GitError("This save changes the same files as your change that is still waiting for approval. "
+                                   "Ask an approver to decide on that one first. Your save is kept on this computer.")
         else:
             self.run(repo, "switch", "-c", name)
+        if stuck:
+            self.run(repo, "branch", "-f", "main", "origin/main")
+
+    def count(self, repo: Path, revs: str) -> int:
+        """How many commits are in a range such as origin/main..HEAD (0 when a side doesn't exist)."""
+        n = self.run(repo, "rev-list", "--count", revs, "--", check=False).strip()
+        return int(n) if n.isdigit() else 0
+
+    def unsent(self, repo: Path, branch: str) -> bool:
+        """True when HEAD has commits that the server's copy of the branch doesn't."""
+        if not self.run(repo, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}", check=False).strip():
+            return True
+        return self.count(repo, f"origin/{branch}..HEAD") > 0
+
+    @staticmethod
+    def refused_as_protected(err: Exception) -> bool:
+        """The server turned the push down because the branch is protected (Gitea, GitHub and GitLab wording)."""
+        t = str(err).lower()
+        return "protected branch" in t or "gh006" in t or "gh013" in t
 
     def pull(self, repo: Path) -> str:
         """Bring the latest main in. On a work branch, main is merged into it (approved work arrives)."""
@@ -239,7 +268,7 @@ class Git:
         """Commit what changed (or just `paths`) and push to `branch`. False when there was nothing to commit."""
         if branch != "main":
             self.use_branch(repo, branch)
-        if paths:
+        if paths is not None:
             for p in paths:
                 if p.exists():
                     self.run(repo, "add", "--", str(p.relative_to(repo)))

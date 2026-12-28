@@ -146,7 +146,9 @@ class Gitea(Forge):
         """Whether this user may push straight to the branch (False when it is protected for them)."""
         try:
             return bool(self._req("GET", f"/repos/{full_name}/branches/{quote(branch, safe='')}").get("user_can_push"))
-        except GiteaError:
+        except GiteaError as e:
+            if ": 404 " not in f"{e} ":
+                raise   # couldn't check: never guess that a direct push is fine
             return True   # no such branch yet (an empty repo): the first push makes it
 
     def my_teams(self) -> list[dict]:

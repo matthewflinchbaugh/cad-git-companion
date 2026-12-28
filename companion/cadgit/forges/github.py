@@ -207,7 +207,9 @@ class GitHub(Forge):
     def can_push(self, full_name: str, branch: str = "main") -> bool:
         try:
             b = self._req("GET", f"/repos/{full_name}/branches/{quote(branch, safe='')}") or {}
-        except ForgeError:
+        except ForgeError as e:
+            if ": 404 " not in f"{e} ":
+                raise   # couldn't check: never guess that a direct push is fine
             return True   # no such branch yet (an empty repo): the first push makes it
         try:
             perms = self._perms(full_name)

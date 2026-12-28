@@ -340,6 +340,8 @@ class Library:
         read-only originals in _reference/. None means "every changed file" (after the same filtering)."""
         rels = ([p.relative_to(e.local).as_posix() for p in paths] if paths
                 else [r.replace("deleted: ", "") for r in self.changed_files(e)])
+        if not rels and self.git.count(e.local, "origin/main..HEAD"):
+            return []   # nothing new, but an earlier save still has to be sent
         ref = [r for r in rels if is_reference(r)]
         if ref:
             self.git.run(e.local, "checkout", "--", *ref, check=False)   # put the originals back as they were
@@ -352,6 +354,16 @@ class Library:
                                + "\n\nUse Save & Commit (SolidCraft) or Save to CAD Library (Fusion), "
                                "which save the STEP for you.")
         return [e.local / r for r in keep]
+
+    def unsent_save(self, e: RepoEntry) -> str:
+        """The message of a save that is only on this computer or was never put up for approval ("" if none)."""
+        if not e.cloned or not self.git.count(e.local, "origin/main..HEAD"):
+            return ""
+        branch = self.git.branch(e.local)
+        if not self.git.unsent(e.local, branch):
+            if not (self.forge.has(forges.PULLS) and branch == self.work_branch()) or self.forge.open_pull_from(e.repo.full_name, branch):
+                return ""
+        return self.git.run(e.local, "log", "-1", "--no-merges", "--format=%s", "origin/main..HEAD", check=False).strip()
 
     def design_set(self, e: RepoEntry, rel: str) -> list[str]:
         """Every file of one design: the same name in the same folder in any CAD format, plus its original
@@ -449,10 +461,20 @@ class Library:
             raise LibraryError("Say what changed before committing.")
         paths = self.shareable(e, paths)
         taken = self.check_save(e, paths)
-        approval = self.needs_approval(e)
+        # a copy already on the work branch pushes there, so it still needs approving
+        approval = self.needs_approval(e) or (self.forge.has(forges.PULLS) and self.git.branch(e.local) == self.work_branch())
         branch = self.work_branch() if approval else "main"
         with self._guard(e):
-            done = self.git.commit_and_push(e.local, message, paths, branch=branch)
+            try:
+                done = self.git.commit_and_push(e.local, message, paths, branch=branch)
+            except GitError as err:
+                if approval or not self.git.refused_as_protected(err) or not self.forge.has(forges.PULLS):
+                    raise
+                # main turned out to be protected: send the same save for approval instead
+                approval, branch = True, self.work_branch()
+                self.git.use_branch(e.local, branch)
+                self.git.push(e.local)
+                done = True
         e.status = self.git.status(e.local)
         if not approval:
             for rel in taken:   # locked only for this save: free it again now main has it
@@ -466,7 +488,7 @@ class Library:
         if not done:
             # nothing new to commit, but unapproved work on the branch with no open request (e.g. withdrawn):
             # offer it again
-            if pr or not self.git.run(e.local, "rev-list", "--count", "origin/main..HEAD", check=False).strip() not in ("", "0"):
+            if not self.git.count(e.local, "origin/main..HEAD") or (pr and not self.git.unsent(e.local, branch)):
                 return False
             with self._guard(e):
                 self.git.push(e.local)

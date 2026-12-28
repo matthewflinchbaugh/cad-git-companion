@@ -201,8 +201,10 @@ class GitLab(Forge):
         try:
             level = self._access(full_name)
             prot = self._req("GET", f"/projects/{_pid(full_name)}/protected_branches/{quote(branch, safe='')}")
-        except ForgeError:
-            return True   # unprotected, missing branch or unknown: let the server decide on push
+        except ForgeError as e:
+            if ": 404 " not in f"{e} ":
+                raise   # couldn't check: never guess that a direct push is fine
+            return True   # unprotected or missing branch
         if level < DEVELOPER:
             return False
         allowed = [a.get("access_level") for a in prot.get("push_access_levels") or []]
