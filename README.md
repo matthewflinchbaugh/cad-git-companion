@@ -68,8 +68,11 @@ Download the file for your system from the Releases page:
 - **macOS (Apple silicon):** unzip `...-macos-arm64.zip` and move the app to Applications. The app
   isn't signed, so right-click it and choose **Open** the first time.
 - **Linux (x86-64):** extract `...-linux-x86_64.tar.gz` and run `CAD Git Companion/CAD Git Companion`.
+- **Android (10 or later):** open `...-android.apk` on the device and allow the install when asked. It works with
+  Gitea/Forgejo, GitHub and GitLab, not plain git servers, and can't preview STEP files. To save from SolidCraft
+  for Android, export as STEP and choose **CAD Library**. See [android/README.md](android/README.md).
 
-On first run the app checks for **Git**, **Git LFS** and **SolidCraft**, and offers to install
+On first run the desktop app checks for **Git**, **Git LFS** and **SolidCraft**, and offers to install
 anything that's missing:
 
 - Windows uses winget.

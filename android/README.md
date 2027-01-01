@@ -9,6 +9,8 @@ Browse projects, download single files, open them in SolidCraft, and save new ve
 
 **Build:** `packaging/build-android.sh VERSION [BRAND_DIR [OUT_DIR]]`. Needs the Android SDK and a git-ignored `android/keystore.properties`.
 
+**Versions:** use the same number as the release it is attached to. The update check compares the app's version with the release tag.
+
 **Saving from SolidCraft:** SolidCraft works on its own copy, so export as STEP, choose *CAD Library*, and tap the file. This app then asks what changed.
 
 **Tests:** `./gradlew :core:test`. Set `CADGIT_LIVE` to a file describing a throwaway Gitea (see `LiveTest`) to run the save rules for real.
